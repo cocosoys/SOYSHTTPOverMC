@@ -12,6 +12,7 @@ import org.bukkit.plugin.java.JavaPlugin;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -111,6 +112,25 @@ public abstract class SoysExpansion {
      */
     public String getVersion() {
         return "";
+    }
+
+    /**
+     * 契约附加字段：本扩展向 {@code __SOYS_CONTEXT__.js} 追加的键值（默认空）。
+     *
+     * <p>注入时机为"页面响应时"，按 <b>owner 插件名</b> 汇总本插件下所有已注册扩展的同名声明，
+     * 先声明先得。当前平台识别的键：</p>
+     * <ul>
+     *   <li>{@code erpModuleId}：ERP 模块标识（如 {@code SOYSPay-ERP}），与 owner 插件名解耦；</li>
+     *   <li>{@code erpModuleRoot}：该模块在 MCERP {@code getRouters} 里的模块路由根
+     *       （{@code "/" + NameSafe.path(identifier)}），前端 vue-router 的模块根。</li>
+     * </ul>
+     *
+     * <p>典型用法：{@code McerpExpansion} 子类覆写本方法，让前端不必再从插件名猜模块标识。</p>
+     *
+     * @return 契约键值；null 与空表等价
+     */
+    public Map<String, String> contractFields() {
+        return Collections.emptyMap();
     }
 
     // ===== 生命周期钩子 =====

@@ -1,5 +1,6 @@
 package com.github.cocosoys.mc.soyshttpovermc.spring.entity.vo;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.github.cocosoys.mc.soyshttpovermc.web.contract.ContractInjector;
 import lombok.Data;
 
@@ -11,6 +12,7 @@ import lombok.Data;
  * 值在响应时按当前服务器实际配置推导（换服务器 / 改 api-prefix 自动适配）。
  */
 @Data
+@JsonInclude(JsonInclude.Include.NON_NULL)
 public class SoysContextContractVO {
 
     /**
@@ -72,4 +74,19 @@ public class SoysContextContractVO {
      * 设备指纹严格模式（strict 绑定）。
      */
     private boolean fpStrict;
+
+    /**
+     * ERP 模块标识（如 {@code SOYSPay-ERP}）：由 owner 插件上的 {@code McerpExpansion} 子类经
+     * {@code contractFields()} 注入。与 owner 插件名解耦——二者不同值时前端不能再按插件名猜模块。
+     *
+     * <p>非 ERP 控制台（owner 插件下没有 ERP 门户扩展）时为 null，序列化时整体省略。</p>
+     */
+    private String erpModuleId;
+
+    /**
+     * ERP 模块路由根（{@code "/" + NameSafe.path(identifier)}，如 {@code /soyspayerp}）：
+     * 与 MCERP {@code MenuRouteServiceImpl.moduleRoute} 合成的模块 path 同源，
+     * 前端 vue-router 直接用它作模块根，不再从插件名派生。
+     */
+    private String erpModuleRoot;
 }

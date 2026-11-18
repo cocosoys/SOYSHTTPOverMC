@@ -2,14 +2,17 @@ package com.github.cocosoys.mc.soyshttpovermc.web.contract;
 
 import com.github.cocosoys.mc.soyshttpovermc.HttpOverMcPlugin;
 import com.github.cocosoys.mc.soyshttpovermc.api.ApiToolkitApi;
+import com.github.cocosoys.mc.soyshttpovermc.api.SoysExpansion;
 import com.github.cocosoys.mc.soyshttpovermc.api.SoysHttpOverMcApi;
 import com.github.cocosoys.mc.soyshttpovermc.spring.entity.vo.SoysContextContractVO;
 import com.github.cocosoys.mc.soyshttpovermc.util.JsonWriter;
+import org.bukkit.plugin.Plugin;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -295,6 +298,31 @@ public class ContractInjector {
         contract.setPageBase(pageBase);
         contract.setFpEnabled(fpEnabled);
         contract.setFpStrict(fpStrict);
+
+        // ERP 门户声明：由 owner 插件下的扩展经 contractFields() 追加（先声明先得）。
+        // 目的是让前端拿到"本模块的 ERP 标识 / 模块路由根"，而不是从 owner 插件名反推——
+        // identifier 与插件名不同值（如 SOYSPay-ERP vs SOYSPay）时，反推必然错位。
+        for (SoysExpansion exp : SoysExpansion.registered().values()) {
+            Plugin expOwner = exp.getOwner();
+            if (expOwner == null || !expOwner.getName().equals(owner)) {
+                continue;
+            }
+            Map<String, String> extra = exp.contractFields();
+            if (extra == null || extra.isEmpty()) {
+                continue;
+            }
+            if (contract.getErpModuleId() == null) {
+                contract.setErpModuleId(blankToNull(extra.get("erpModuleId")));
+            }
+            if (contract.getErpModuleRoot() == null) {
+                contract.setErpModuleRoot(blankToNull(extra.get("erpModuleRoot")));
+            }
+        }
         return JsonWriter.write(contract);
+    }
+
+    /** 空白字符串归一为 null（契约字段未声明时整体省略，而非输出空串）。 */
+    private static String blankToNull(String s) {
+        return (s == null || s.trim().isEmpty()) ? null : s.trim();
     }
 }
