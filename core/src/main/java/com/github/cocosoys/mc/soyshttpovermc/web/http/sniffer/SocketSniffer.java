@@ -12,6 +12,10 @@ import com.github.cocosoys.mc.soyshttpovermc.web.gateway.GatewayFilter;
 import com.github.cocosoys.mc.soyshttpovermc.web.gateway.PolicyResult;
 import com.github.cocosoys.mc.soyshttpovermc.web.http.HttpRequestHandler;
 import com.github.cocosoys.mc.soyshttpovermc.web.proto.FrameProto;
+import com.github.cocosoys.mc.soyshttpovermc.web.upstream.UpgradeContext;
+import com.github.cocosoys.mc.soyshttpovermc.web.upstream.UpgradeTunnel;
+import com.github.cocosoys.mc.soyshttpovermc.web.upstream.UpstreamRegistry;
+import com.github.cocosoys.mc.soyshttpovermc.web.upstream.WssRelayTunnel;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.*;
@@ -119,6 +123,10 @@ public class SocketSniffer {
      */
     private final int httpConcurrency;
     /**
+     * 上游转播前缀路由表（由 HttpOverMcPluginProxy 在 setSniffer 之后注入；null=不启用隧道）。
+     */
+    private volatile UpstreamRegistry upstreamRegistry;
+    /**
      * keep-alive 空闲关闭调度（单线程，守护）。
      */
     private static final ScheduledExecutorService idleExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
@@ -174,6 +182,15 @@ public class SocketSniffer {
      */
     public void setTlsEngineSupplier(Supplier<SSLEngine> tlsEngineSupplier) {
         this.tlsEngineSupplier = tlsEngineSupplier;
+    }
+
+    /**
+     * 注入上游转播前缀路由表（由 HttpOverMcPluginProxy 在 setSniffer 之后调用）。
+     * <p>为 null 时本嗅探器不处理任何 WebSocket 上游隧道；普通 HTTP 前缀转播不依赖本注入
+     * （由 WebFrontendHandler 直接读取 WebRegistry）。</p>
+     */
+    public void setUpstreamRegistry(UpstreamRegistry upstreamRegistry) {
+        this.upstreamRegistry = upstreamRegistry;
     }
 
     /**
@@ -511,6 +528,21 @@ public class SocketSniffer {
             if (p.headers != null) {
                 p.headers.put(ApiRequestContext.HEADER_REMOTE_IP, ip);
             }
+
+            // WebSocket 升级隧道：命中上游前缀则接管为长连接。
+            // 必须在这里 return —— 一旦继续走 handler.handle，101 会被当成普通 HTTP 响应写回，
+            // 浏览器判定握手失败并无限重连。
+            UpstreamRegistry upstreams = upstreamRegistry;
+            if (upstreams != null && UpgradeTunnel.isWebSocketUpgrade(p.headers)) {
+                UpstreamRegistry.Route route = upstreams.match(p.path);
+                if (route != null && route.getTarget().isWebsocket()) {
+                    UpgradeContext uc = new UpgradeContext(ctx, tls, p.method, p.path, ip,
+                            p.headers, route.getTarget(), route.getPrefix());
+                    new WssRelayTunnel().start(uc);
+                    return;
+                }
+            }
+
             FrameProto.HttpResponseFrame resp = handler.handle(p.method, p.path, p.headers, p.body);
             code = resp.getStatusCode();
             byte[] body = resp.getBody().toByteArray();

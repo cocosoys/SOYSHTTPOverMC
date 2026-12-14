@@ -5,8 +5,8 @@ import com.github.cocosoys.mc.soyshttpovermc.spring.entity.SoysPermGroup;
 import com.github.cocosoys.mc.soyshttpovermc.enums.SoysPermOwnerType;import com.github.cocosoys.mc.soyshttpovermc.spring.entity.SoysPermPermission;
 import com.github.cocosoys.mc.soyshttpovermc.spring.entity.SoysPermUser;
 import com.github.cocosoys.mc.soyshttpovermc.spring.entity.SoysPermUserGroup;
+import com.github.cocosoys.mc.soyshttpovermc.identity.IdentityKeys;
 import com.github.cocosoys.mc.soyshttpovermc.spring.service.ILocalPermStorage;
-import com.github.cocosoys.mc.soyshttpovermc.util.UuidUtil;
 import lombok.CustomLog;
 
 import java.util.ArrayList;
@@ -22,9 +22,14 @@ import java.util.List;
  * 读写复用统一 ORM 门面（{@link com.github.cocosoys.mc.soyshttpovermc.orm.DATA}，SQL 可用走 SQL，
  * 否则 YAML，见 {@code storage.backends.*}），IO 经 {@link ILocalPermStorage} 抽象。</p>
  *
- * <p>用户侧身份键一律为 UUID 主键（离线服为确定性离线 UUID，见
- * {@link com.github.cocosoys.mc.soyshttpovermc.util.UuidUtil}）：玩家名仅是属性。
- * 所有用户操作方法入参「玩家名或 UUID」均可，统一经 {@link #userKey(String)} 归一到 uuid 键。</p>
+ * <p>用户侧身份键为 {@code soys_perm_user.identity_key}（<b>语义由版本决定</b>，见
+ * {@link com.github.cocosoys.mc.soyshttpovermc.identity.IdentityKeys}）：</p>
+ * <ul>
+ *   <li>1.7.10+：标准小写 UUID（离线服为确定性离线 UUID）；玩家名仅是属性。</li>
+ *   <li>1.6.4：玩家名（大小写由 {@code permission.identity.name-key} 决定）；
+ *       {@code uuid} 列恒为 null。</li>
+ * </ul>
+ * <p>所有用户操作方法入参「玩家名或 UUID」均可，统一经 {@link #userKey(String)} 归一到身份键。</p>
  *
  * <p>节点规范化：</p>
  * <ul>
@@ -55,12 +60,28 @@ public class LocalPermissionStore {
     }
 
     /**
-     * 用户身份主键：统一归一到 UUID（标准小写带横线）。
-     * 已识别为 UUID（带/不带横线）→ 原样归一；否则视为玩家名 → 推导离线 UUID。
-     * 离线服下离线 UUID 由玩家名确定性推导（见 {@link com.github.cocosoys.mc.soyshttpovermc.util.UuidUtil}）。
+     * 用户身份主键：归一到 {@code soys_perm_user.identity_key}。
+     *
+     * <p><b>大小写精确</b>：MC 离线服中 {@code Admin} 与 {@code admin} 是两个不同玩家，
+     * 名字<b>原样</b>参与离线 UUID 派生，二者身份键必然不同。此处不再做任何权威名 /
+     * 大小写折叠（1.5.0 初版的折叠会造成跨玩家越权，已撤销）。</p>
+     *
+     * <p>{@code name-key}（exact 默认 / lowercase 显式可选）的大小写规则由
+     * {@link IdentityKeys#keyOf(String)} 内部统一处理，本方法只做 trim 后直接委托。</p>
+     *
+     * @param identity 玩家名或 UUID（带/不带横线）
+     * @return 身份键；空白返回空串
      */
     public static String userKey(String identity) {
-        return UuidUtil.keyOf(identity);
+        if (identity == null) {
+            return "";
+        }
+        String s = identity.trim();
+        if (s.isEmpty()) {
+            return "";
+        }
+        // 大小写规则（exact/lowercase）由 IdentityKeys.keyOf 内部按配置处理；此处不折叠
+        return IdentityKeys.keyOf(s);
     }
 
     /**
@@ -225,20 +246,26 @@ public class LocalPermissionStore {
     }
 
     /**
-     * 创建/更新用户（upsert；uuid 主键，名字仅作属性同步）。
-     * 传入玩家名时自动补录离线 UUID 与玩家名属性；传入 UUID 时按原样归一主键。
+     * 创建/更新用户（upsert；{@code identity_key} 主键，名字 / uuid 仅作属性同步）。
+     *
+     * <p>属性写入规则：{@code player} = 玩家名原样（大小写不纠正），
+     * {@code uuid} = {@link IdentityKeys#uuidColumnOf}（1.6.4 恒为 null）。</p>
      */
     public boolean createUser(String player) {
         String pk = userKey(player);
         if (pk.isEmpty()) return false;
-        String name = UuidUtil.isUuid(player) ? null : player.trim(); // 名字输入才记录玩家名属性
+        String display = IdentityKeys.playerNameOf(player); // 原样名字或 UUID 反查名，不做大小写纠正
         SoysPermUser u = getUser(pk);
         if (u == null) {
             u = new SoysPermUser(pk);
             u.setCreateTime(new java.util.Date());
         }
-        if (name != null && !name.equals(u.getPlayer())) {
-            u.setPlayer(name); // 同步最新玩家名属性
+        String uuidColumn = IdentityKeys.uuidColumnOf(player);
+        if (uuidColumn != null) {
+            u.setUuid(uuidColumn);
+        }
+        if (display != null && !display.equals(u.getPlayer())) {
+            u.setPlayer(display); // 同步最新玩家名属性
         }
         u.setUpdateTime(new java.util.Date());
         return storage.save(u);

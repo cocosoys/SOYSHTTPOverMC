@@ -1,5 +1,6 @@
 package com.github.cocosoys.mc.soyshttpovermc.web.swagger;
 
+import com.github.cocosoys.mc.soyshttpovermc.identity.PlayerNames;
 import com.github.cocosoys.mc.soyshttpovermc.util.AjaxResult;
 import com.github.cocosoys.mc.soyshttpovermc.web.WebInterceptor;
 import com.github.cocosoys.mc.soyshttpovermc.web.gateway.policy.auth.util.AuthUtils;
@@ -126,7 +127,8 @@ public final class SwaggerGuardInterceptor implements WebInterceptor {
         if (player == null || player.isEmpty()) {
             return Outcome.stopJson(401, "需要玩家登录后才能访问 Swagger 文档");
         }
-        if (!Bukkit.getOfflinePlayer(player).isOp()) {
+        // 大小写不敏感（Admin / ADMIN / admin 视为同一人；1.6.4 按名字判定）
+        if (!PlayerNames.isOp(player)) {
             return Outcome.stopJson(403, "需要服务器 OP 权限才能访问 Swagger 文档");
         }
         // 已登录 + OP：调试端点单独分流（其余路径放行由后续路由处理）

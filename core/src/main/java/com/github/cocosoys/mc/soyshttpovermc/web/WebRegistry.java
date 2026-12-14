@@ -4,6 +4,8 @@ import com.github.cocosoys.mc.soyshttpovermc.i18n.I18n;
 import com.github.cocosoys.mc.soyshttpovermc.enums.RequestMethod;
 import com.github.cocosoys.mc.soyshttpovermc.api.event.WebResourcesEvent;
 import com.github.cocosoys.mc.soyshttpovermc.web.contract.ContractInjector;
+import com.github.cocosoys.mc.soyshttpovermc.web.upstream.UpstreamRegistry;
+import com.github.cocosoys.mc.soyshttpovermc.web.upstream.UpstreamTarget;
 import lombok.CustomLog;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.Bukkit;
@@ -85,6 +87,13 @@ public class WebRegistry {
      * 宿主插件名（SOYSHTTPOverMC 本体）：其登记不加 /plugins 前缀
      */
     private final String hostName;
+
+    /**
+     * 上游转播前缀路由表（"本地前缀 → 外部服务"的代理/隧道注册）。
+     * <p>与 {@link #pages} / {@link #networkPages} 是并列关系：这里是"按请求转发到别人"，
+     * 而那两者是"返回我预先准备的内容"。{@link HttpFrontendRouter} 与嗅探器分别读取它。</p>
+     */
+    private final UpstreamRegistry upstreamRoutes = new UpstreamRegistry();
 
     /**
      * 默认 HTTP 方法（保持向后兼容：未显式指定方法时按 GET 登记）。
@@ -622,6 +631,47 @@ public class WebRegistry {
                 ownerPlugin, page.cacheTtlSeconds(),
                 permissions == null || permissions.isEmpty() ? "" : " 权限=" + permissions);
         return ne;
+    }
+
+    // ================================================================
+    // 上游转播（前缀 → 外部服务）
+    // ================================================================
+
+    /** 上游前缀路由表本体（供 WebFrontendHandler / SocketSniffer 只读匹配）。 */
+    public UpstreamRegistry upstreamRegistry() {
+        return upstreamRoutes;
+    }
+
+    /**
+     * 登记一个上游转播前缀（同前缀覆盖）。
+     *
+     * @param prefix 本地路径前缀（如 {@code /web/plugins/WebGame/cloud/1/live}）
+     * @param target 上游目标
+     * @param tag    反注册标签（插件侧按 tag 批量清理）
+     * @param owner  归属插件名（插件禁用时随 {@link #unregisterPlugin(String)} 清理）
+     * @return 登记记录；参数非法返回 null
+     */
+    public UpstreamRegistry.Route registerUpstream(String prefix, UpstreamTarget target, String tag, String owner) {
+        UpstreamRegistry.Route route = upstreamRoutes.register(prefix, target, tag, owner);
+        if (route != null) {
+            log.infoT("log.web.register-upstream", "登记上游转播: {0} -> {1} tag={2} owner={3}",
+                    route.getPrefix(), target.getBaseUrl(), tag, owner);
+        }
+        return route;
+    }
+
+    /** 按请求路径匹配上游前缀（最长前缀优先）；无命中返回 null。 */
+    public UpstreamTarget matchUpstream(String cleanPath) {
+        return upstreamRoutes.matchTarget(cleanPath);
+    }
+
+    /** 按 tag 批量反注册上游前缀，返回移除条数。 */
+    public int unregisterUpstreamByTag(String tag) {
+        int n = upstreamRoutes.unregisterByTag(tag);
+        if (n > 0) {
+            log.infoT("log.web.unregister-upstream-tag", "按 tag 反注册上游转播: {0} 条 (tag={1})", n, tag);
+        }
+        return n;
     }
 
     public List<String> networkPagePermissions(String httpMethod, String cleanPath) {

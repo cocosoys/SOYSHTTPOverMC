@@ -1,6 +1,7 @@
 package com.github.cocosoys.mc.soyshttpovermc.permission;
 
 import com.github.cocosoys.mc.soyshttpovermc.annotations.PermissionService;
+import com.github.cocosoys.mc.soyshttpovermc.identity.PlayerNames;
 import com.github.cocosoys.mc.soyshttpovermc.web.gateway.GatewayFilter;
 import com.github.cocosoys.mc.soyshttpovermc.web.gateway.policy.auth.issuer.CredentialIssuer;
 import com.github.cocosoys.mc.soyshttpovermc.web.gateway.policy.auth.issuer.CredentialPresentation;
@@ -41,19 +42,28 @@ public class PlayerPermissionService implements PermissionService {
         // 非会话令牌（其它颁发器凭证/无法解析）→ 拒绝：最高权限只授予服主手动颁发的 key，
         // 不允许第三方随意注册颁发器即获得全权限
         if (player == null) return false;
-        Player online = Bukkit.getPlayerExact(player);
+        // 大小写精确：令牌 sub 保持登录时的原始拼写，canonical 仅 trim 不改大小写。
+        // Admin 与 admin 在离线服是两个玩家，必须各自判定，不能折叠（否则跨玩家越权）。
+        String name = PlayerNames.canonical(player);
+        if (name == null) return false;
+        Player online = PlayerNames.online(name);
         if (online != null) return online.hasPermission(permission);
         // 玩家离线：Spigot 1.12.2 的 OfflinePlayer 无 hasPermission API，仅 op 可经离线权限放行（保守默认）
-        return Bukkit.getOfflinePlayer(player).isOp();
+        return PlayerNames.isOp(name);
     }
 
     /**
      * 解析凭证绑定的玩家名（token/cookie → 玩家；无会话颁发器/非玩家令牌返回 null）。供 API 访问事件用。
+     *
+     * <p><b>这是全插件读取令牌主体的唯一出口</b>：仅 trim，<b>保留原始大小写</b>。
+     * 离线服中 {@code Admin} 与 {@code admin} 是两个玩家，令牌 sub 各指其人，互不继承权限。</p>
      */
     public String subjectOf(CredentialPresentation credential) {
         if (credential == null) return null;
         SessionTokenIssuer issuer = findSessionIssuer();
-        return issuer == null ? null : issuer.subjectOf(credential);
+        if (issuer == null) return null;
+        String subject = issuer.subjectOf(credential);
+        return subject == null ? null : PlayerNames.canonical(subject);
     }
 
     /**

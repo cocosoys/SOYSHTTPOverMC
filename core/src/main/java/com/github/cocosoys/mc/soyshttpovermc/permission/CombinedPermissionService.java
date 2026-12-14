@@ -1,5 +1,6 @@
 package com.github.cocosoys.mc.soyshttpovermc.permission;
 
+import com.github.cocosoys.mc.soyshttpovermc.identity.PlayerNames;
 import com.github.cocosoys.mc.soyshttpovermc.permission.local.ApiKeyStore;
 import com.github.cocosoys.mc.soyshttpovermc.permission.local.LocalPermissionStore;
 import com.github.cocosoys.mc.soyshttpovermc.spring.impl.LocalPermStorageImpl;
@@ -23,7 +24,9 @@ import java.util.List;
  * <p>判断顺序：
  * <ol>
  *   <li>{@code super.hasPermission()} — Bukkit 原生权限（在线）+ 离线 OP 检查；
- *       返回 true 则直接通过，不再向下执行（性能优化，避免不必要的插件 API 调用）。</li>
+ *       返回 true 则直接通过，不再向下执行（性能优化，避免不必要的插件 API 调用）。
+ *       <b>自 1.5.0 起</b>：主体名先经 {@link PlayerNames#canonical} 归一（{@code Admin}→{@code admin}），
+ *       消除大小写变体导致的 403。</li>
  *   <li>遍历 {@link ProviderRegistry#getActiveProviders()} 中的所有权限提供者；
  *       在线玩家调用 {@code hasPermission(player, permission)}，
  *       离线玩家调用 {@code hasOfflinePermission(playerName, permission)}；
@@ -98,7 +101,7 @@ public class CombinedPermissionService extends PlayerPermissionService {
             return false; // 无活跃提供者，父类已判断过，直接拒绝
         }
 
-        Player online = Bukkit.getPlayerExact(playerName);
+        Player online = PlayerNames.online(playerName);
         if (online != null) {
             // 在线玩家：调用各提供者的 hasPermission
             for (PermissionProvider provider : providers) {
@@ -144,7 +147,8 @@ public class CombinedPermissionService extends PlayerPermissionService {
         String fallback = ((com.github.cocosoys.mc.soyshttpovermc.HttpOverMcPlugin) plugin).getDelegate().coreConfig().getString("permission.offline-fallback", "op-only");
         if ("op-only".equalsIgnoreCase(fallback)) {
             try {
-                if (Bukkit.getOfflinePlayer(playerName).isOp()) {
+                // 大小写不敏感（1.6.4 按名字、1.7.10+ 按 UUID 名单，统一由 PlayerNames 处理）
+                if (PlayerNames.isOp(playerName)) {
                     return true;
                 }
             } catch (Throwable ignored) {

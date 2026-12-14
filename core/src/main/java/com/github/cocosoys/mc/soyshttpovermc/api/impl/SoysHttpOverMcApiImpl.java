@@ -6,6 +6,8 @@ import com.github.cocosoys.mc.soyshttpovermc.web.ApiRegistry;
 import com.github.cocosoys.mc.soyshttpovermc.web.CorsRegistry;
 import com.github.cocosoys.mc.soyshttpovermc.web.LargeFileLoaderRegistry;
 import com.github.cocosoys.mc.soyshttpovermc.web.WebRegistry;
+import com.github.cocosoys.mc.soyshttpovermc.web.upstream.UpstreamRegistry;
+import com.github.cocosoys.mc.soyshttpovermc.web.upstream.UpstreamTarget;
 import com.github.cocosoys.mc.soyshttpovermc.web.gateway.GatewayFilter;
 import org.bukkit.plugin.Plugin;
 
@@ -25,12 +27,14 @@ public class SoysHttpOverMcApiImpl implements SoysHttpOverMcApi {
     private final ExtensionImpl extension;
     private final DataRegistrationImpl dataRegistration;
     private final HttpOverMcPlugin hostPlugin;
+    private final WebRegistry webRegistry;
 
     public SoysHttpOverMcApiImpl(Plugin hostPlugin, ApiRegistry apiRegistry,
                                  WebRegistry webRegistry, GatewayFilter gateway,
                                  LargeFileLoaderRegistry largeFileLoaderRegistry,
                                  CorsRegistry corsRegistry) {
         this.hostPlugin = (HttpOverMcPlugin) hostPlugin;
+        this.webRegistry = webRegistry;
         this.apiRegistration = new ApiRegistrationImpl(apiRegistry);
         this.webPage = new WebPageImpl(webRegistry, largeFileLoaderRegistry, corsRegistry);
         this.authCredential = new AuthCredentialImpl(gateway);
@@ -78,5 +82,23 @@ public class SoysHttpOverMcApiImpl implements SoysHttpOverMcApi {
     @Override
     public void registerReloadHook(ReloadHttpConfigHandler handler) {
         hostPlugin.getDelegate().registerReloadHook(handler);
+    }
+
+    @Override
+    public UpstreamRegistry.Route registerUpstream(String prefix, UpstreamTarget target, String tag) {
+        if (webRegistry == null) {
+            return null;
+        }
+        return webRegistry.registerUpstream(prefix, target, tag, hostPlugin.getName());
+    }
+
+    @Override
+    public UpstreamTarget matchUpstream(String cleanPath) {
+        return webRegistry == null ? null : webRegistry.matchUpstream(cleanPath);
+    }
+
+    @Override
+    public int unregisterUpstreamByTag(String tag) {
+        return webRegistry == null ? 0 : webRegistry.unregisterUpstreamByTag(tag);
     }
 }

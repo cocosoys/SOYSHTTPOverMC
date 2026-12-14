@@ -2,6 +2,7 @@ package com.github.cocosoys.mc.soyshttpovermc.spring.impl;
 
 import com.github.cocosoys.mc.soyshttpovermc.api.event.GatewayEvent;
 import com.github.cocosoys.mc.soyshttpovermc.enums.LoginMode;
+import com.github.cocosoys.mc.soyshttpovermc.identity.PlayerNames;
 import com.github.cocosoys.mc.soyshttpovermc.spring.entity.SoysSsoTicket;
 import com.github.cocosoys.mc.soyshttpovermc.spring.entity.vo.AuthStatusEntityVO;
 import com.github.cocosoys.mc.soyshttpovermc.spring.entity.vo.LoginModeEntityVO;
@@ -151,7 +152,7 @@ public class AuthServiceImpl implements IAuthService {
         AuthStatusEntityVO data = new AuthStatusEntityVO();
         data.setPlayer(player);
         data.setAuthenticated(true);
-        data.setOnline(Bukkit.getPlayerExact(player) != null);
+        data.setOnline(PlayerNames.isOnline(player));
         // 登录模式：offline=玩家使用离线模式登录网页（打标签）；online=在线正常登录（含升级后）
         data.setMode(mode == null ? null : mode.name().toLowerCase());
         return AjaxResult.success(data);
@@ -208,7 +209,7 @@ public class AuthServiceImpl implements IAuthService {
                 AuthStatusEntityVO data = new AuthStatusEntityVO();
                 data.setPlayer(loggedPlayer);
                 data.setAuthenticated(true);
-                data.setOnline(Bukkit.getPlayerExact(loggedPlayer) != null);
+                data.setOnline(PlayerNames.isOnline(loggedPlayer));
                 data.setMode(mode == null ? null : mode.name().toLowerCase());
                 data.setIp(clientIp);
                 return ApiResponse.status(200, AjaxResult.success(data), null);
@@ -264,7 +265,7 @@ public class AuthServiceImpl implements IAuthService {
                         AuthStatusEntityVO data = new AuthStatusEntityVO();
                         data.setPlayer(rememberedPlayer);
                         data.setAuthenticated(true);
-                        data.setOnline(Bukkit.getPlayerExact(rememberedPlayer) != null);
+                        data.setOnline(PlayerNames.isOnline(rememberedPlayer));
                         data.setMode(mode == null ? null : mode.name().toLowerCase());
                         data.setRememberAutoLogin(true);
                         data.setFpEnabled(bridge.isFpEnabled());

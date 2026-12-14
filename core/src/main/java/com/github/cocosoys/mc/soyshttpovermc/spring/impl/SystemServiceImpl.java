@@ -32,7 +32,8 @@ public class SystemServiceImpl extends BaseServiceImpl<SystemInfoEntityVO> imple
 
     @Override
     public SystemInfoEntityVO getVersion() {
-        return new SystemInfoEntityVO("SOYSHTTPOverMC", "1.0.0",
+        // 版本号手动维护：升级 pom 的 <revision> 时同步改这里（当前 1.5.0）
+        return new SystemInfoEntityVO("SOYSHTTPOverMC", "1.5.0",
                 "三协议端口: MC / 明文 HTTP / HTTPS", port);
     }
 

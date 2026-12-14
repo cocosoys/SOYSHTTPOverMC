@@ -1,6 +1,8 @@
 package com.github.cocosoys.mc.soyshttpovermc.api;
 
 import com.github.cocosoys.mc.soyshttpovermc.exception.ExceptionBus;
+import com.github.cocosoys.mc.soyshttpovermc.web.upstream.UpstreamRegistry;
+import com.github.cocosoys.mc.soyshttpovermc.web.upstream.UpstreamTarget;
 
 /**
  * 对外集成门面总入口（Holder）。
@@ -80,4 +82,30 @@ public interface SoysHttpOverMcApi {
      * 执行 {@code /soyshttp reload} 时会随本插件一同刷新自身配置（自动检测机制之一）。
      */
     void registerReloadHook(ReloadHttpConfigHandler handler);
+
+    // ================================================================
+    // 能力组 8：上游转播（本地路径前缀 → 外部服务）
+    // ================================================================
+
+    /**
+     * 登记一个上游转播前缀：访问 {@code <prefix>/...} 时转发到 {@code target.baseUrl()} 对应的路径。
+     *
+     * <p>同一前缀可同时承载普通 HTTP 与 WebSocket（{@code Upgrade: websocket}）；
+     * 普通请求由 {@code WebFrontendHandler} 整包转发，Upgrade 请求由嗅探器接管为长连接隧道。</p>
+     *
+     * <p><b>注意</b>：WebSocket 隧道当前仅在内置 {@code SocketSniffer} 路径生效
+     * （即没有版本适配器覆盖的服务端版本）；普通 HTTP 转播不受此限制。</p>
+     *
+     * @param prefix 本地路径前缀（如 {@code /web/plugins/WebGame/cloud/1/live}）
+     * @param target 上游目标
+     * @param tag    反注册标签（插件侧按 tag 批量清理）
+     * @return 登记记录；prefix/target 非法返回 null
+     */
+    UpstreamRegistry.Route registerUpstream(String prefix, UpstreamTarget target, String tag);
+
+    /** 按请求路径匹配上游前缀（最长前缀优先）；无命中返回 null。 */
+    UpstreamTarget matchUpstream(String cleanPath);
+
+    /** 按 tag 批量反注册上游前缀，返回移除条数。 */
+    int unregisterUpstreamByTag(String tag);
 }

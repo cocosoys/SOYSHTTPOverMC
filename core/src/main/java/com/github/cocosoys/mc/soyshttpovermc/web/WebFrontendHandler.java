@@ -9,6 +9,8 @@ import com.github.cocosoys.mc.soyshttpovermc.util.HttpFrames;
 import com.github.cocosoys.mc.soyshttpovermc.web.gateway.policy.auth.issuer.CredentialPresentation;
 import com.github.cocosoys.mc.soyshttpovermc.web.gateway.policy.auth.util.AuthUtils;
 import com.github.cocosoys.mc.soyshttpovermc.web.contract.ContractInjector;
+import com.github.cocosoys.mc.soyshttpovermc.web.upstream.HttpUpstreamProxy;
+import com.github.cocosoys.mc.soyshttpovermc.web.upstream.UpstreamRegistry;
 import com.github.cocosoys.mc.soyshttpovermc.web.proto.FrameProto;
 import com.google.protobuf.ByteString;
 import lombok.CustomLog;
@@ -233,6 +235,17 @@ public class WebFrontendHandler {
                     .setFragmentIndex(0)
                     .setTotalFragments(1)
                     .build();
+        }
+
+        // 上游转播前缀（"本地前缀 → 外部服务"）：显式注册的代理路由必须优先于本地所有路由，
+        // 否则会被目录索引 / SPA 回退 / 静态资源解析抢走 —— 尤其无扩展名的 /api/* 会被
+        // SPA 回退成 index.html（200 HTML），导致 JSON 解析失败而难以定位。
+        if (webRegistry != null) {
+            UpstreamRegistry.Route upstream = webRegistry.upstreamRegistry().match(cleanPath);
+            if (upstream != null) {
+                return HttpUpstreamProxy.forward(upstream.getTarget(), upstream.getPrefix(),
+                        m, cleanPath, query, headers, body);
+            }
         }
 
         // 插件登记网页（第三方插件注册；默认前缀 /plugins/<插件名>，强制代理无前缀；

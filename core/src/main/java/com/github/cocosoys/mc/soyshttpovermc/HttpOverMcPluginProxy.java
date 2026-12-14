@@ -9,6 +9,7 @@ import com.github.cocosoys.mc.soyshttpovermc.api.impl.SoysHttpOverMcApiImpl;
 import com.github.cocosoys.mc.soyshttpovermc.command.SoysHttpCommand;
 import com.github.cocosoys.mc.soyshttpovermc.config.ConfigManager;
 import com.github.cocosoys.mc.soyshttpovermc.config.EulaConfig;
+import com.github.cocosoys.mc.soyshttpovermc.config.IdentityConfig;
 import com.github.cocosoys.mc.soyshttpovermc.config.LanguageConfig;
 import com.github.cocosoys.mc.soyshttpovermc.config.PagesConfig;
 import com.github.cocosoys.mc.soyshttpovermc.enums.ProxyPlatform;
@@ -204,6 +205,8 @@ public class HttpOverMcPluginProxy {
         }
         // 3) 日志门面 + 级别过滤
         LogKit.init(plugin.getLogger(), coreConfig().getString("log.level", "INFO"));
+        // 3.05) 玩家身份模型（1.6.4 兼容）：必须在任何权限/登录逻辑之前装配
+        applyIdentityConfig();
         // 3.25) 国际化（日志就绪后再次装配）
         initLanguageConfig();
         // 3.5) Web 内容缓存
@@ -340,6 +343,17 @@ public class HttpOverMcPluginProxy {
     }
 
     /**
+     * 装配玩家身份模型（config.yml → permission.identity）。
+     *
+     * <p>必须在任何权限判定 / 登录签发之前调用；幂等，/soyshttp reload 会再次调用。
+     * 内部同时清空 {@code PlayerNames} 的权威名缓存。</p>
+     */
+    public void applyIdentityConfig() {
+        IdentityConfig cfg = IdentityConfig.load(coreConfig());
+        cfg.apply();
+    }
+
+    /**
      * pages.yml 配置对象（web.* 段 / pages 段统一在此；可能为 null=文件落盘失败）。
      */
     public YamlConfiguration getPagesConfig() {
@@ -407,6 +421,8 @@ public class HttpOverMcPluginProxy {
         plugin.setPagePermissionChecker(PagesConfig.Manual.buildPermissionChecker(plugin));
         String levelRaw = coreConfig().getString("log.level", "INFO");
         LogKit.setLevel(levelRaw);
+        // 身份模型（permission.identity 可能已修改；同时清空权威名缓存）
+        applyIdentityConfig();
         initStorage();
         File gatewayDir = ConfigManager.ensureGatewayFiles(plugin);
         rebuildGateway(gatewayDir);
@@ -846,6 +862,8 @@ public class HttpOverMcPluginProxy {
                 if (handle != null) {
                     plugin.setSnifferHandle(handle);
                     log.infoT("log.sniffer.adapter-installed", "已安装版本兼容嗅探器: {0}", installer.id());
+                    log.infoT("log.upstream.ws-scope-limited",
+                            "上游 WebSocket 隧道仅在 core 内置 SocketSniffer 生效；当前版本仅启用普通 HTTP 前缀转播");
                     return;
                 }
                 log.warnT("log.sniffer.adapter-install-empty",
@@ -857,9 +875,15 @@ public class HttpOverMcPluginProxy {
         }
 
         // 2) 回退 core 内置 SocketSniffer
-        plugin.setSniffer(new SocketSniffer(plugin, handler,
+        SocketSniffer builtinSniffer = new SocketSniffer(plugin, handler,
                 () -> true, plugin.getMaxBody(), stats, plugin.getGateway(),
-                getTlsEngineSupplier(), trustProxy, httpConcurrency, httpQueue, keepAliveIdleSeconds));
+                getTlsEngineSupplier(), trustProxy, httpConcurrency, httpQueue, keepAliveIdleSeconds);
+        // 注入上游转播路由表：WebSocket 隧道需要它做前缀匹配；
+        // 普通 HTTP 前缀转播不依赖本注入（WebFrontendHandler 自行读取 WebRegistry）。
+        if (plugin.getWebRegistry() != null) {
+            builtinSniffer.setUpstreamRegistry(plugin.getWebRegistry().upstreamRegistry());
+        }
+        plugin.setSniffer(builtinSniffer);
         plugin.getSniffer().install();
     }
 

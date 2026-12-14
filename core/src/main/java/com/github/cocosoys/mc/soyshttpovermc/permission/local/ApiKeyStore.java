@@ -1,5 +1,6 @@
 package com.github.cocosoys.mc.soyshttpovermc.permission.local;
 
+import com.github.cocosoys.mc.soyshttpovermc.identity.IdentityKeys;
 import com.github.cocosoys.mc.soyshttpovermc.spring.entity.SoysApiKey;
 import com.github.cocosoys.mc.soyshttpovermc.enums.SoysPermOwnerType;
 import com.github.cocosoys.mc.soyshttpovermc.spring.entity.SoysPermPermission;
@@ -178,17 +179,21 @@ public class ApiKeyStore {
     }
 
     /**
-     * 绑定玩家（玩家名或 UUID 均可，统一归一到 UUID 主键；名字仅作属性同步）。
+     * 绑定玩家（玩家名或 UUID 均可，统一归一到身份键；名字 / uuid 列按版本写入）。
+     *
+     * <p>1.7.10+：{@code uuid} 列 = 派生 UUID；{@code player} 列为玩家名原样（UUID 输入时可为 null）。</p>
+     * <p>1.6.4：{@code uuid} 列恒为 null；{@code player} 列 = 玩家名原样（名字输入时必有）。</p>
      */
     public boolean bind(String id, String playerOrUuid) {
         SoysApiKey k = findById(id);
         if (k == null) return false;
-        if (UuidUtil.isUuid(playerOrUuid)) {
-            k.setUuid(UuidUtil.keyOf(playerOrUuid));
-            k.setPlayer(null);
-        } else {
-            k.setUuid(UuidUtil.keyOf(playerOrUuid));
-            k.setPlayer(playerOrUuid == null ? null : playerOrUuid.trim());
+        String key = LocalPermissionStore.userKey(playerOrUuid);
+        if (key.isEmpty()) return false;
+        boolean uuidInput = UuidUtil.isUuid(playerOrUuid);
+        String name = uuidInput ? null : IdentityKeys.playerNameOf(playerOrUuid); // 原样名字，不纠正大小写
+        k.setUuid(IdentityKeys.uuidColumnOf(playerOrUuid));
+        if (name != null) {
+            k.setPlayer(name);
         }
         k.setUpdateTime(new Date());
         return storage.save(k);

@@ -1,6 +1,8 @@
 package com.github.cocosoys.mc.soyshttpovermc.web.gateway.policy.auth.bridge;
 
 import com.github.cocosoys.mc.soyshttpovermc.enums.LoginMode;
+import com.github.cocosoys.mc.soyshttpovermc.identity.IdentityKeys;
+import com.github.cocosoys.mc.soyshttpovermc.identity.PlayerNames;
 import com.github.cocosoys.mc.soyshttpovermc.orm.DATA;
 import com.github.cocosoys.mc.soyshttpovermc.spring.entity.SoysSsoTicket;
 import com.github.cocosoys.mc.soyshttpovermc.util.AjaxResult;
@@ -299,7 +301,9 @@ public class AuthLoginBridge {
      * 登记玩家已签发的会话令牌（LoginEvent 时调用）。
      */
     public void storeToken(String player, String token) {
-        playerTokens.put(player, token);
+        String canonical = PlayerNames.canonical(player);
+        if (canonical == null) return;
+        playerTokens.put(canonical, token);
     }
 
     /**
@@ -335,12 +339,16 @@ public class AuthLoginBridge {
      * 内部：按登录模式策略签发令牌（校验通过后调用）。
      */
     private String issueByUsername0(String name) {
+        // 大小写精确：登录表单输入原样写进 sub（canonical 仅 trim）。
+        // Admin 与 admin 在离线服是两个玩家，不得折叠，否则跨玩家继承 OP/权限。
+        String canonical = PlayerNames.canonical(name);
+        if (canonical == null) return null;
         LoginModePolicy policy = loginModePolicy;
-        LoginMode mode = policy.decideLogin(name);
-        if (mode == LoginMode.OFFLINE && !policy.allowOfflineLogin(name)) {
+        LoginMode mode = policy.decideLogin(canonical);
+        if (mode == LoginMode.OFFLINE && !policy.allowOfflineLogin(canonical)) {
             return null; // 策略禁止离线登录
         }
-        return issueToken(name, mode);
+        return issueToken(canonical, mode);
     }
 
     /**
@@ -354,8 +362,10 @@ public class AuthLoginBridge {
      * 按指定登录模式签发并登记令牌（返回 JWT 令牌字符串，同 token 可作 Bearer / X-API-Key / Cookie）。
      */
     public String issueToken(String player, LoginMode mode) {
-        String token = issuer.issueToken(player, mode);
-        playerTokens.put(player, token);
+        String canonical = PlayerNames.canonical(player);
+        if (canonical == null) return null;
+        String token = issuer.issueToken(canonical, mode);
+        playerTokens.put(canonical, token);
         return token;
     }
 
@@ -754,17 +764,20 @@ public class AuthLoginBridge {
     }
 
     /**
-     * 回填绑定记录的玩家 UUID（Bukkit 在线时取在线实体；不在线时按离线 UUID 算法，与
-     * UuidUtil 语义一致——见 {@link com.github.cocosoys.mc.soyshttpovermc.util.UuidUtil}）。
+     * 回填绑定记录的玩家 UUID（1.7.10+：在线取真实 UUID，离线取确定性离线 UUID；
+     * <b>1.6.4 无 UUID API → 保持 null</b>，见 {@link IdentityKeys#uuidColumnOf(String)}）。
      */
     private static void fillUuid(SoysDeviceBinding b, String player) {
         if (b == null || b.getUuid() != null) return;
         try {
-            Player online = Bukkit.getPlayerExact(player);
+            Player online = PlayerNames.online(player);
             if (online != null) {
                 b.setUuid(online.getUniqueId().toString());
-            } else {
-                b.setUuid(com.github.cocosoys.mc.soyshttpovermc.util.UuidUtil.uuidOf(player).toString());
+                return;
+            }
+            String uuid = IdentityKeys.uuidColumnOf(player);
+            if (uuid != null) {
+                b.setUuid(uuid);
             }
         } catch (Throwable ignored) {
         }
@@ -776,47 +789,53 @@ public class AuthLoginBridge {
      * 记录网页端登录 IP（网页登录成功时调用，用于后续游戏端 IP 匹配免登录）。
      */
     public void recordWebLogin(String player, String ip) {
-        if (player == null || ip == null) return;
-        webLoginIps.put(player, ip);
+        String canonical = PlayerNames.canonical(player);
+        if (canonical == null || ip == null) return;
+        webLoginIps.put(canonical, ip);
     }
 
     /**
      * 记录游戏端登录 IP（AuthMe LoginEvent 时调用，用于后续网页端 IP 匹配自动登录）。
      */
     public void recordGameLogin(String player, String ip) {
-        if (player == null || ip == null) return;
-        gameLoginIps.put(player, ip);
+        String canonical = PlayerNames.canonical(player);
+        if (canonical == null || ip == null) return;
+        gameLoginIps.put(canonical, ip);
     }
 
     /**
      * 获取网页端登录 IP（未登录返回 null）。
      */
     public String getWebLoginIp(String player) {
-        return player == null ? null : webLoginIps.get(player);
+        String canonical = PlayerNames.canonical(player);
+        return canonical == null ? null : webLoginIps.get(canonical);
     }
 
     /**
      * 获取游戏端登录 IP（未登录返回 null）。
      */
     public String getGameLoginIp(String player) {
-        return player == null ? null : gameLoginIps.get(player);
+        String canonical = PlayerNames.canonical(player);
+        return canonical == null ? null : gameLoginIps.get(canonical);
     }
 
     /**
      * 网页端是否已登录（有令牌记录 + 有登录 IP）。
      */
     public boolean isWebLoggedIn(String player) {
-        if (player == null) return false;
-        return playerTokens.containsKey(player) && webLoginIps.containsKey(player);
+        String canonical = PlayerNames.canonical(player);
+        if (canonical == null) return false;
+        return playerTokens.containsKey(canonical) && webLoginIps.containsKey(canonical);
     }
 
     /**
      * 游戏端是否已登录（玩家当前在线 + 有登录 IP 记录）。
      */
     public boolean isGameLoggedIn(String player) {
-        if (player == null) return false;
-        if (!gameLoginIps.containsKey(player)) return false;
-        return Bukkit.getPlayerExact(player) != null;
+        String canonical = PlayerNames.canonical(player);
+        if (canonical == null) return false;
+        if (!gameLoginIps.containsKey(canonical)) return false;
+        return PlayerNames.online(canonical) != null;
     }
 
     /**
@@ -900,7 +919,8 @@ public class AuthLoginBridge {
      * 由请求凭证解析绑定主体（玩家名），供登录信息接口查询；无效凭证返回 null。
      */
     public String subjectOf(CredentialPresentation p) {
-        return p == null ? null : issuer.subjectOf(p);
+        String subject = p == null ? null : issuer.subjectOf(p);
+        return subject == null ? null : PlayerNames.canonical(subject);
     }
 
     /**
@@ -940,10 +960,10 @@ public class AuthLoginBridge {
      */
     public String upgradeOfflineIfOnline(CredentialPresentation p) {
         if (p == null || !p.hasAnyCredential()) return null;
-        String player = issuer.subjectOf(p);
+        String player = subjectOf(p);
         if (player == null) return null;
         if (issuer.modeOf(p) != LoginMode.OFFLINE) return null;
-        Player online = Bukkit.getPlayerExact(player);
+        Player online = PlayerNames.online(player);
         if (online == null) return null;
         // 玩家已在线：旧离线令牌进黑名单 + 签发在线令牌（无状态 JWT 只能换发）
         issuer.revoke(p);

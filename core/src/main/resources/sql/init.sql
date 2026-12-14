@@ -24,15 +24,21 @@
 --    执行时请使用: mysql --default-character-set=utf8mb4 -u<用户> -p < 库名 < init.sql
 -- ============================================================================
 
--- ---------- 用户级权限表（主键 = 玩家 UUID） ----------
+-- ---------- 用户级权限表（主键 = 身份键 identity_key） ----------
+-- ⚠ 1.5.0 起主键由 uuid 改为 identity_key（兼容 1.6.4：无 UUID API 时身份键 = 玩家名）。
+--   身份键语义：1.7.10+ = 标准小写 UUID（含 '-'）；1.6.4 = 玩家名（[a-zA-Z0-9_]{1,16}，不含 '-'）。
+--   uuid 列降级为属性列：1.6.4 恒为 NULL（供跨版本迁移识别 / 外部系统对接）。
+--   从 1.4.1 及更早升级：必须先 DROP TABLE soys_perm_user 再启动（插件不自动删表）。
 CREATE TABLE IF NOT EXISTS `soys_perm_user` (
-  `uuid`       VARCHAR(64)  PRIMARY KEY COMMENT '玩家 UUID（主键，区分大小写）',
-  `player`     VARCHAR(255)          COMMENT '玩家名（冗余；改名后以 uuid 为准）',
+  `identity_key` VARCHAR(64)  PRIMARY KEY COMMENT '身份键：1.7.10+=玩家 UUID；1.6.4=玩家名（不含 -）',
+  `uuid`       VARCHAR(64)           COMMENT '玩家 UUID（属性列；1.6.4 恒为 NULL）',
+  `player`     VARCHAR(255)          COMMENT '玩家名（权威真名；改名后以 identity_key 为准）',
   `expiry`     VARCHAR(255)          COMMENT '用户级权限过期时间（yyyy-MM-dd HH:mm:ss；空 = 不过期）',
   `vip_level`  VARCHAR(64)  NOT NULL DEFAULT '0' COMMENT '会员等级（V2 迁移字段，最新结构内置）',
   `create_time` VARCHAR(255)          COMMENT '创建时间（yyyy-MM-dd HH:mm:ss）',
   `update_time` VARCHAR(255)          COMMENT '最后更新时间（yyyy-MM-dd HH:mm:ss）',
-  KEY `idx_perm_user_player` (`player`)
+  KEY `idx_perm_user_player` (`player`),
+  KEY `idx_perm_user_uuid` (`uuid`)
 );
 
 -- ---------- 权限组定义表 ----------
@@ -47,7 +53,7 @@ CREATE TABLE IF NOT EXISTS `soys_perm_group` (
 );
 
 -- ---------- 权限节点表 ----------
--- owner_type: GROUP / USER；owner_id: 组 ID 或玩家 UUID
+-- owner_type: GROUP / USER / APIKEY；owner_id: 组 ID / 身份键（identity_key）/ X-API-Key 主键 id
 -- permission: 权限节点（":" 与 "." 等价，如 "test:ping" ≡ "test.ping"）
 -- negative:   1 = 负权限（拒绝）
 CREATE TABLE IF NOT EXISTS `soys_perm_permission` (
@@ -63,7 +69,7 @@ CREATE TABLE IF NOT EXISTS `soys_perm_permission` (
 -- 注意: group 为 SQL 保留字（GROUP BY），必须用反引号包裹
 CREATE TABLE IF NOT EXISTS `soys_perm_user_group` (
   `id`    VARCHAR(64)  PRIMARY KEY COMMENT '记录 ID',
-  `uuid`  VARCHAR(255)          COMMENT '玩家 UUID',
+  `uuid`  VARCHAR(255)          COMMENT '身份键（identity_key：1.7.10+=UUID；1.6.4=玩家名）',
   `group` VARCHAR(255)          COMMENT '权限组 ID（保留字，已反引号包裹）'
 );
 

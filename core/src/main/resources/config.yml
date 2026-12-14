@@ -237,6 +237,56 @@ permission:
   #   false           — 所有离线玩家返回 false（最严格）
   offline-fallback: op-only
 
+  # ==========================================================================
+  #  玩家身份模型（1.6.4 兼容）
+  # --------------------------------------------------------------------------
+  #  决定「什么是玩家的唯一身份」：UUID 还是玩家名。
+  #
+  #  mode:
+  #    auto    — 按服务端能力自动选择（推荐，默认）
+  #              1.6.4（无 OfflinePlayer#getUniqueId）→ name
+  #              1.7.10+                          → uuid
+  #    name    — 强制用玩家名作身份键：
+  #              1.6.4 默认行为；1.7.10+ 上仅建议用于迁移 / 缺陷对照测试，启动会告警
+  #    uuid    — 强制用 UUID 作身份键：
+  #              1.6.4 不支持，填 uuid 会被拒绝并回退 auto→name（不会崩溃）
+  #
+  #  name-key（仅 mode=name 生效；1.7.10+ 恒为 UUID，本项不参与）:
+  #    exact     — 保留原始大小写，Admin 与 admin 是两个不同的玩家（推荐，默认）
+  #                ⚠ MC 离线服（online-mode=false）下玩家名区分大小写：
+  #                  Admin 与 admin 的离线 UUID 不同、存档/权限/OP 各自独立，
+  #                  必须保持 exact，否则 lowercase 会让 Admin 继承 admin 的 OP 权限而越权
+  #    lowercase — 名字统一小写，Admin / ADMIN / admin 视为同一人（仅正版服/特殊场景）
+  #                ⚠ 离线服下严禁使用：这是跨玩家越权漏洞，不是“拼写纠错”
+  #
+  #  legacy-warn — 名字模式下启动打印一次性提醒（uuid 列为 null / 键规则 / lowercase 风险）
+  #
+  #  【存储语义（1.5.0 起）】
+  #    soys_perm_user.identity_key  主键：1.7.10+ = UUID；1.6.4 = 玩家名（原样大小写）
+  #    soys_perm_user.uuid          属性：1.7.10+ = UUID；1.6.4 = null
+  #    soys_perm_user.player        属性：玩家名（原样大小写，不做纠正）
+  #
+  #  【⚠ 从 1.4.1 及更早版本升级：必须先手动建表】
+  #    旧版以 soys_perm_user.uuid 为主键，1.5.0 改为 identity_key 主键。
+  #    插件不会自动 DROP 任何表（避免误删生产数据），请先执行：
+  #
+  #      -- MySQL / SQLite（任选对应后端执行一次）
+  #      DROP TABLE IF EXISTS soys_perm_user;
+  #      DELETE FROM soys_perm_permission;      -- ownerId 值域随之变化，旧数据清空
+  #      DELETE FROM soys_perm_user_group;      -- uuid 列值域随之变化，旧数据清空
+  #      DELETE FROM soys_api_key WHERE uuid IS NOT NULL AND uuid <> '';
+  #
+  #    YAML 后端：删除数据目录下 soys_perm_user.yml / soys_perm_permission.yml /
+  #              soys_perm_user_group.yml（soys_perm_group.yml 可保留）。
+  #
+  #    重启后插件会自动 CREATE TABLE（新结构）。详见
+  #    docs/zh_CN/附录-玩家身份模型与版本兼容.md
+  # ==========================================================================
+  identity:
+    mode: auto
+    name-key: exact
+    legacy-warn: true
+
 
 # ============================================================================
 #  数据存储（ORM 多后端：单主 + 指定类型读写）

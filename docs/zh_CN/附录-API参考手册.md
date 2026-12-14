@@ -156,7 +156,7 @@ SoysHttpOverMcApi api = HttpOverMcPlugin.getInstance().getApi();
 
 | 文件 | 关键节点 |
 | --- | --- |
-| `config.yml` | `upload` / `mc.public-host` / `mc.public-port` / `mc.trust-proxy` / `proxy.server-name` / `proxy.proxy-address` / `sniffer` / `http-backend.mode` / `log.level` / `permission.providers` / `permission.offline-fallback` / `storage.*` / `auto.ops.*` |
+| `config.yml` | `upload` / `mc.public-host` / `mc.public-port` / `mc.trust-proxy` / `proxy.server-name` / `proxy.proxy-address` / `sniffer` / `http-backend.mode` / `log.level` / `permission.providers` / `permission.offline-fallback` / `permission.identity.*` / `storage.*` / `auto.ops.*` |
 | `pages.yml` | `web.root` / `web.home` / `web.cache.*` / `web.large-file-*` / `pages.page` / `pages.auto` / `pages.alias` / `permissions` |
 | `language.yml` | `current` / `rule` / `sources` |
 | `EULA.yml` | `eula`（true 同意） |
