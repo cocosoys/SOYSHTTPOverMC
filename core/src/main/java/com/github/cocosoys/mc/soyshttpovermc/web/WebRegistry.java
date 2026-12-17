@@ -654,8 +654,10 @@ public class WebRegistry {
     public UpstreamRegistry.Route registerUpstream(String prefix, UpstreamTarget target, String tag, String owner) {
         UpstreamRegistry.Route route = upstreamRoutes.register(prefix, target, tag, owner);
         if (route != null) {
-            log.infoT("log.web.register-upstream", "登记上游转播: {0} -> {1} tag={2} owner={3}",
-                    route.getPrefix(), target.getBaseUrl(), tag, owner);
+            log.infoT("log.web.register-upstream",
+                    "登记上游转播: {0} -> {1} tag={2} owner={3} insecureTls={4} websocket={5}",
+                    route.getPrefix(), target.getBaseUrl(), tag, owner,
+                    target.isInsecureTls(), target.isWebsocket());
         }
         return route;
     }

@@ -10,7 +10,9 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import javax.net.ssl.SSLException;
 import java.net.HttpURLConnection;
+import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.util.List;
 import java.util.Map;
@@ -48,9 +50,13 @@ public final class HttpUpstreamProxy {
                                                        String method, String cleanPath, String query,
                                                        Map<String, String> headers, byte[] body) {
         String upstreamPath = stripLocalPrefix(cleanPath, localPrefix);
+        // 错误响应里只暴露上游路径，绝不带 query（可能含 token 等凭据）
+        String reportPath = stripQuery(upstreamPath);
         String targetUrl = target.resolve(upstreamPath, query);
 
         HttpURLConnection conn = null;
+        // 当前所处阶段，用于失败分类；连接成功后逐段推进
+        String stage = STAGE_REQUEST;
         try {
             URL url = new URL(targetUrl);
             conn = (HttpURLConnection) url.openConnection();
@@ -63,9 +69,18 @@ public final class HttpUpstreamProxy {
             conn.setRequestProperty("Accept-Encoding", "identity");
 
             copyRequestHeaders(conn, headers);
-
+            // 仅对 insecureTls=true 的上游、仅在这一条连接上放宽 TLS 校验
+            UpstreamTls.apply(conn, target);
+            // setDoOutput 必须在 connect() 之前调用（已连接后再调用会抛 IllegalStateException）
             if (body != null && body.length > 0) {
                 conn.setDoOutput(true);
+            }
+
+            stage = STAGE_CONNECT;
+            conn.connect();
+
+            stage = STAGE_REQUEST;
+            if (body != null && body.length > 0) {
                 OutputStream out = null;
                 try {
                     out = conn.getOutputStream();
@@ -76,7 +91,9 @@ public final class HttpUpstreamProxy {
                 }
             }
 
+            stage = STAGE_RESPONSE;
             int status = conn.getResponseCode();
+            stage = STAGE_BODY;
             InputStream in = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
             byte[] respBody = readAll(in, target.getMaxBodyBytes());
 
@@ -115,9 +132,14 @@ public final class HttpUpstreamProxy {
             b.setBody(ByteString.copyFrom(respBody));
             return b.build();
         } catch (Exception e) {
-            log.warnT("log.upstream.http-fail", "上游转发失败 {0} -> {1}: {2}",
-                    cleanPath, targetUrl, String.valueOf(e));
-            return errorFrame(502, "upstream forward failed: " + safeMessage(e));
+            String kind = classifyKind(e, stage);
+            // TLS 握手可能在 connect/getOutputStream/getResponseCode 任一步被真正触发，
+            // 只要有 SSL 异常就归到 handshake 阶段，避免暴露成笼统的 request/response
+            String reportStage = "tls".equals(kind) ? STAGE_HANDSHAKE : stage;
+            // 详情只进服务端日志；响应体只给 kind/stage/upstream(baseUrl)/path（均不含 query）
+            log.warnT("log.upstream.http-fail", "上游转发失败 {0} -> {1} (kind={2}, stage={3}): {4}",
+                    reportPath, target.getBaseUrl(), kind, reportStage, String.valueOf(e));
+            return upstreamErrorFrame(kind, reportStage, target.getBaseUrl(), reportPath);
         } finally {
             if (conn != null) {
                 try {
@@ -128,9 +150,78 @@ public final class HttpUpstreamProxy {
         }
     }
 
+    /** 转发失败阶段：建连（TCP + TLS 握手）。 */
+    private static final String STAGE_CONNECT = "connect";
+    /** 转发失败阶段：TLS 握手。 */
+    private static final String STAGE_HANDSHAKE = "handshake";
+    /** 转发失败阶段：构造并发送请求。 */
+    private static final String STAGE_REQUEST = "request";
+    /** 转发失败阶段：等待/读取响应头与状态码。 */
+    private static final String STAGE_RESPONSE = "response";
+    /** 转发失败阶段：读取/解压响应体。 */
+    private static final String STAGE_BODY = "body";
+
+    /**
+     * 构造结构化 502 错误帧：只暴露 kind/stage/upstream/path，不含异常文本、query 或凭据。
+     */
+    private static FrameProto.HttpResponseFrame upstreamErrorFrame(String kind, String stage,
+                                                                  String upstream, String path) {
+        String data = "{\"kind\":\"" + escapeJson(kind)
+                + "\",\"stage\":\"" + escapeJson(stage)
+                + "\",\"upstream\":\"" + escapeJson(upstream)
+                + "\",\"path\":\"" + escapeJson(path) + "\"}";
+        return errorFrame(502, "upstream forward failed", data);
+    }
+
+    /** 按异常类型链 + 所处阶段归类失败原因（不依赖 getResponseCode 前后的粗粒度猜测）。 */
+    static String classifyKind(Throwable e, String stage) {
+        if (hasCause(e, SSLException.class)) {
+            return "tls";
+        }
+        if (findCause(e, BodyTooLargeException.class) != null) {
+            return "body_too_large";
+        }
+        if (hasCause(e, SocketTimeoutException.class)) {
+            return STAGE_CONNECT.equals(stage) || STAGE_HANDSHAKE.equals(stage)
+                    ? "connect_timeout" : "read_timeout";
+        }
+        if (STAGE_REQUEST.equals(stage)) {
+            return "request";
+        }
+        if (STAGE_RESPONSE.equals(stage) || STAGE_BODY.equals(stage)) {
+            return "io";
+        }
+        return "connect";
+    }
+
+    private static boolean hasCause(Throwable e, Class<? extends Throwable> type) {
+        return findCause(e, type) != null;
+    }
+
+    private static <T extends Throwable> T findCause(Throwable e, Class<T> type) {
+        Throwable cur = e;
+        int depth = 0;
+        while (cur != null && depth++ < 16) {
+            if (type.isInstance(cur)) {
+                return type.cast(cur);
+            }
+            Throwable next = cur.getCause();
+            if (next == cur) {
+                break;
+            }
+            cur = next;
+        }
+        return null;
+    }
+
     /** 构造一个 JSON 错误帧（不泄露异常栈给浏览器）。 */
     public static FrameProto.HttpResponseFrame errorFrame(int status, String msg) {
-        String json = "{\"code\":" + status + ",\"msg\":\"" + escapeJson(msg) + "\",\"data\":null}";
+        return errorFrame(status, msg, null);
+    }
+
+    private static FrameProto.HttpResponseFrame errorFrame(int status, String msg, String dataJson) {
+        String json = "{\"code\":" + status + ",\"msg\":\"" + escapeJson(msg) + "\",\"data\":"
+                + (dataJson == null ? "null" : dataJson) + "}";
         return FrameProto.HttpResponseFrame.newBuilder()
                 .setStatusCode(status)
                 .putHeaders("Content-Type", MimeTypes.forExt("json"))
@@ -157,6 +248,16 @@ public final class HttpUpstreamProxy {
             return p.substring(prefix.length());
         }
         return p;
+    }
+
+    /** 去掉路径里可能混入的 query/fragment，避免把 query 带进错误响应与日志。 */
+    private static String stripQuery(String path) {
+        String p = UpstreamRegistry.stripQuery(path);
+        int h = p.indexOf('#');
+        if (h >= 0) {
+            p = p.substring(0, h);
+        }
+        return p.isEmpty() ? "/" : p;
     }
 
     private static void copyRequestHeaders(HttpURLConnection conn, Map<String, String> headers) {
@@ -285,7 +386,7 @@ public final class HttpUpstreamProxy {
         while ((n = in.read(buf)) > 0) {
             total += n;
             if (total > maxBytes) {
-                throw new IOException("response body exceeds limit " + maxBytes + " bytes");
+                throw new BodyTooLargeException(maxBytes);
             }
             bos.write(buf, 0, n);
         }
@@ -311,9 +412,11 @@ public final class HttpUpstreamProxy {
         }
     }
 
-    private static String safeMessage(Throwable t) {
-        String m = t.getMessage();
-        return m == null ? t.getClass().getSimpleName() : m;
+    /** 响应体超过上限（单独归类为 body_too_large，而不是普通 io）。 */
+    private static final class BodyTooLargeException extends IOException {
+        BodyTooLargeException(int maxBytes) {
+            super("response body exceeds limit " + maxBytes + " bytes");
+        }
     }
 
     private static String escapeJson(String s) {

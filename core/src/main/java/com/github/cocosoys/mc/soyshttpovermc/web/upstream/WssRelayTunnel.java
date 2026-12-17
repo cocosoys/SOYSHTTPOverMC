@@ -20,12 +20,7 @@ import io.netty.handler.timeout.IdleStateHandler;
 import io.netty.util.ReferenceCountUtil;
 import lombok.CustomLog;
 
-import javax.net.ssl.SSLContext;
-import javax.net.ssl.SSLEngine;
-import javax.net.ssl.TrustManager;
-import javax.net.ssl.X509TrustManager;
 import java.nio.charset.StandardCharsets;
-import java.security.cert.X509Certificate;
 import java.util.Arrays;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -110,7 +105,7 @@ public final class WssRelayTunnel implements UpgradeTunnel {
                     protected void initChannel(SocketChannel ch) {
                         if (ssl) {
                             try {
-                                ch.pipeline().addLast("soys-upstream-ssl", new SslHandler(buildClientEngine(target)));
+                                ch.pipeline().addLast("soys-upstream-ssl", new SslHandler(UpstreamTls.createClientSSLEngine(target)));
                             } catch (Throwable e) {
                                 log.warnT("log.upstream.ws-tls-fail", "构建上游 TLS 失败: {0}", String.valueOf(e));
                                 ch.close();
@@ -132,34 +127,6 @@ public final class WssRelayTunnel implements UpgradeTunnel {
             }
         });
     }
-
-    private static SSLEngine buildClientEngine(UpstreamTarget target) throws Exception {
-        SSLContext sc = SSLContext.getInstance("TLS");
-        if (target.isInsecureTls()) {
-            sc.init(null, new TrustManager[]{TRUST_ALL}, new java.security.SecureRandom());
-        } else {
-            sc.init(null, null, new java.security.SecureRandom());
-        }
-        SSLEngine engine = sc.createSSLEngine(target.getHost(), target.getPort());
-        engine.setUseClientMode(true);
-        return engine;
-    }
-
-    /** 自签证书场景的信任全部实现（仅在 insecureTls=true 时使用）。 */
-    private static final X509TrustManager TRUST_ALL = new X509TrustManager() {
-        @Override
-        public void checkClientTrusted(X509Certificate[] chain, String authType) {
-        }
-
-        @Override
-        public void checkServerTrusted(X509Certificate[] chain, String authType) {
-        }
-
-        @Override
-        public X509Certificate[] getAcceptedIssuers() {
-            return new X509Certificate[0];
-        }
-    };
 
     // ================================================================
     // 上游握手
