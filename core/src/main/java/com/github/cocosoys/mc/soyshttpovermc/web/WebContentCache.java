@@ -204,6 +204,36 @@ public class WebContentCache {
     }
 
     /**
+     * 手动失效单个路径：同时清理常驻缓存与 LRU 缓存（登记表覆盖注册/卸载时由 {@link WebRegistry} 调用）。
+     * <p>常驻缓存不淘汰、无 TTL，若不在登记变更时主动失效，同一路径重新登记后会一直返回旧字节直到重启。</p>
+     */
+    public void evict(String path) {
+        if (path == null || path.isEmpty()) return;
+        boolean removed = pinnedBytes.remove(path) != null;
+        synchronized (this) {
+            Cached c = lru.remove(path);
+            if (c != null) {
+                lruBytes -= c.bytes.length;
+                removed = true;
+            }
+        }
+        if (removed) {
+            log.infoT("log.web.cache-evict", "Web 缓存：登记变更已失效 {0}", path);
+        }
+    }
+
+    /**
+     * 批量失效（null/空集合忽略）。
+     */
+    public void evictAll(Collection<String> paths) {
+        if (paths == null || paths.isEmpty()) return;
+        // 去重，避免同一路径重复打印日志
+        for (String p : new LinkedHashSet<>(paths)) {
+            evict(p);
+        }
+    }
+
+    /**
      * 手动淘汰：供定时任务/接口调用（无需线程常驻，仅在写入时自动淘汰）。
      */
     public void sweep() {

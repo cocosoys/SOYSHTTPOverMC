@@ -3,6 +3,7 @@ package com.github.cocosoys.mc.soyshttpovermc.web.http.sniffer;
 import com.github.cocosoys.mc.soyshttpovermc.web.RequestStats;
 import com.github.cocosoys.mc.soyshttpovermc.web.gateway.GatewayFilter;
 import com.github.cocosoys.mc.soyshttpovermc.web.http.HttpRequestHandler;
+import com.github.cocosoys.mc.soyshttpovermc.web.upstream.UpstreamRegistry;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import javax.net.ssl.SSLEngine;
@@ -30,12 +31,24 @@ public final class HttpSnifferDeps {
     private final int httpConcurrency;
     private final int httpQueue;
     private final int keepAliveIdleSeconds;
+    /** 上游转播路由表（WebSocket 升级隧道按前缀匹配；普通 HTTP 转播不依赖本字段）。 */
+    private final UpstreamRegistry upstreamRegistry;
 
     public HttpSnifferDeps(JavaPlugin plugin, HttpRequestHandler handler, BooleanSupplier ready,
                            int maxBody, RequestStats stats, GatewayFilter gateway,
                            Supplier<SSLEngine> tlsEngineSupplier, Supplier<SSLContext> sslContextSupplier,
                            boolean trustProxy,
                            int httpConcurrency, int httpQueue, int keepAliveIdleSeconds) {
+        this(plugin, handler, ready, maxBody, stats, gateway, tlsEngineSupplier, sslContextSupplier,
+                trustProxy, httpConcurrency, httpQueue, keepAliveIdleSeconds, null);
+    }
+
+    public HttpSnifferDeps(JavaPlugin plugin, HttpRequestHandler handler, BooleanSupplier ready,
+                           int maxBody, RequestStats stats, GatewayFilter gateway,
+                           Supplier<SSLEngine> tlsEngineSupplier, Supplier<SSLContext> sslContextSupplier,
+                           boolean trustProxy,
+                           int httpConcurrency, int httpQueue, int keepAliveIdleSeconds,
+                           UpstreamRegistry upstreamRegistry) {
         this.plugin = plugin;
         this.handler = handler;
         this.ready = ready;
@@ -48,6 +61,7 @@ public final class HttpSnifferDeps {
         this.httpConcurrency = httpConcurrency;
         this.httpQueue = httpQueue;
         this.keepAliveIdleSeconds = keepAliveIdleSeconds;
+        this.upstreamRegistry = upstreamRegistry;
     }
 
     public JavaPlugin plugin() {
@@ -96,5 +110,9 @@ public final class HttpSnifferDeps {
 
     public int keepAliveIdleSeconds() {
         return keepAliveIdleSeconds;
+    }
+
+    public UpstreamRegistry upstreamRegistry() {
+        return upstreamRegistry;
     }
 }

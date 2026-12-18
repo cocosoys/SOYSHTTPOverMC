@@ -8,6 +8,11 @@ import com.github.cocosoys.mc.soyshttpovermc.web.gateway.GatewayFilter;
 import com.github.cocosoys.mc.soyshttpovermc.web.gateway.PolicyResult;
 import com.github.cocosoys.mc.soyshttpovermc.web.http.HttpRequestHandler;
 import com.github.cocosoys.mc.soyshttpovermc.web.proto.FrameProto;
+import com.github.cocosoys.mc.soyshttpovermc.web.upstream.UpgradeTunnel;
+import com.github.cocosoys.mc.soyshttpovermc.web.upstream.UpstreamRegistry;
+import com.github.cocosoys.mc.soyshttpovermc.web.upstream.WsClientBridge;
+import com.github.cocosoys.mc.soyshttpovermc.web.upstream.WsTunnel;
+import com.github.cocosoys.mc.soyshttpovermc.web.upstream.WsTunnelMeta;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
@@ -52,6 +57,8 @@ public class StandaloneHttpServer {
     private final String host;
     private final Supplier<SSLEngine> tlsEngineSupplier;
     private final int maxBodyBytes;
+    /** 上游转播路由表（WebSocket 升级隧道按前缀匹配）；为 null 时不启用 WS 隧道。 */
+    private final UpstreamRegistry upstreamRegistry;
 
     /**
      * 500 内部错误响应体（预编译常量；键序与 JsonWriter 输出一致：msg, code）。
@@ -69,6 +76,15 @@ public class StandaloneHttpServer {
                                 String host, int port,
                                 Supplier<SSLEngine> tlsEngineSupplier,
                                 int maxBodyBytes) {
+        this(plugin, handler, gateway, stats, host, port, tlsEngineSupplier, maxBodyBytes, null);
+    }
+
+    public StandaloneHttpServer(JavaPlugin plugin, HttpRequestHandler handler,
+                                GatewayFilter gateway, RequestStats stats,
+                                String host, int port,
+                                Supplier<SSLEngine> tlsEngineSupplier,
+                                int maxBodyBytes,
+                                UpstreamRegistry upstreamRegistry) {
         this.plugin = plugin;
         this.handler = handler;
         this.gateway = gateway;
@@ -77,6 +93,7 @@ public class StandaloneHttpServer {
         this.port = port;
         this.tlsEngineSupplier = tlsEngineSupplier;
         this.maxBodyBytes = Math.max(1024, maxBodyBytes);
+        this.upstreamRegistry = upstreamRegistry;
     }
 
     /**
@@ -189,6 +206,16 @@ public class StandaloneHttpServer {
                     }
                 }
 
+                // WebSocket 升级隧道：命中上游前缀则接管为长连接（与同端口嗅探路径行为一致）
+                UpstreamRegistry upstreams = upstreamRegistry;
+                if (upstreams != null && UpgradeTunnel.isWebSocketUpgrade(headers)) {
+                    UpstreamRegistry.Route route = upstreams.match(path);
+                    if (route != null && route.getTarget().isWebsocket()) {
+                        startWebSocketTunnel(ctx, method, path, headers, clientIp, tls, route);
+                        return;
+                    }
+                }
+
                 // 业务处理
                 FrameProto.HttpResponseFrame resp = handler.handle(method, path, headers, body);
                 int statusCode = resp.getStatusCode();
@@ -216,6 +243,46 @@ public class StandaloneHttpServer {
         public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
             log.warnT("log.server.standalone-connection-error", "独立服务器连接异常: {0}", cause);
             ctx.close();
+        }
+
+        /**
+         * 接管 WebSocket 升级：移除 HTTP 编解码器，把当前 handler 替换为裸字节 relay，
+         * 交给共享的 {@link WsTunnel} 状态机完成「转发握手 → 回写 101 → 双向泵」。
+         * 调用发生在客户端 eventLoop 的 channelRead 回调内。
+         */
+        private void startWebSocketTunnel(ChannelHandlerContext ctx, String method, String path,
+                                          Map<String, String> headers, String clientIp,
+                                          boolean tls, UpstreamRegistry.Route route) {
+            Channel ch = ctx.channel();
+            // 暂停读取，避免切换窗口期新到的字节被 HTTP codec/handler 处理
+            ch.config().setAutoRead(false);
+            ChannelPipeline p = ctx.pipeline();
+            if (p.get("aggregator") != null) {
+                try {
+                    p.remove("aggregator");
+                } catch (Throwable ignored) {
+                }
+            }
+            if (p.get("codec") != null) {
+                try {
+                    p.remove("codec");
+                } catch (Throwable ignored) {
+                }
+            }
+            WsTunnelMeta meta = new WsTunnelMeta(tls, method, path, clientIp, headers,
+                    route.getTarget(), route.getPrefix(), "handler");
+            StandaloneClientBridge bridge = new StandaloneClientBridge(ch, ctx, tls);
+            WsTunnel tunnel = WsTunnel.start(meta, bridge);
+            // 把当前 HTTP handler 就地替换为 relay（handlerAdded 会 rebind 写回 ctx 并标记 relayInstalled）
+            if (p.get("handler") != null) {
+                p.replace("handler", WsTunnel.CLIENT_RELAY_NAME, new StandaloneRelayHandler(tunnel, bridge));
+            } else if (p.get(WsTunnel.CLIENT_RELAY_NAME) == null) {
+                p.addLast(WsTunnel.CLIENT_RELAY_NAME, new StandaloneRelayHandler(tunnel, bridge));
+            }
+            ch.config().setAutoRead(true);
+            if (stats != null) {
+                stats.recordRequest(method, path, 101, 0);
+            }
         }
 
         private Map<String, String> convertHeaders(HttpHeaders headers) {
@@ -262,6 +329,130 @@ public class StandaloneHttpServer {
             if (!keepAlive) {
                 ctx.close();
             }
+        }
+    }
+
+    // ================================================================
+    // WebSocket 客户端桥（独立服务器：core io.netty）
+    // ================================================================
+
+    private static final class StandaloneClientBridge implements WsClientBridge {
+
+        private final Channel channel;
+        private final boolean tls;
+        private volatile ChannelHandlerContext writeCtx;
+        private volatile boolean relayInstalled;
+
+        StandaloneClientBridge(Channel channel, ChannelHandlerContext initial, boolean tls) {
+            this.channel = channel;
+            this.writeCtx = initial;
+            this.tls = tls;
+        }
+
+        void rebind(ChannelHandlerContext relayCtx) {
+            this.writeCtx = relayCtx;
+            this.relayInstalled = true;
+        }
+
+        @Override
+        public boolean isTls() {
+            return tls;
+        }
+
+        @Override
+        public void writeToClient(final byte[] data) {
+            if (data == null || data.length == 0) {
+                return;
+            }
+            channel.eventLoop().execute(() -> {
+                ChannelHandlerContext c = writeCtx;
+                if (c == null) {
+                    return;
+                }
+                ByteBuf buf = Unpooled.wrappedBuffer(data);
+                if (tls) {
+                    c.writeAndFlush(buf);
+                } else {
+                    c.pipeline().firstContext().writeAndFlush(buf);
+                }
+            });
+        }
+
+        @Override
+        public void closeClient() {
+            channel.eventLoop().execute(channel::close);
+        }
+
+        @Override
+        public void setClientAutoRead(final boolean autoRead) {
+            channel.eventLoop().execute(() -> channel.config().setAutoRead(autoRead));
+        }
+
+        @Override
+        public boolean isClientWritable() {
+            return channel.isWritable();
+        }
+
+        @Override
+        public boolean isClientActive() {
+            return channel.isActive();
+        }
+
+        @Override
+        public void installClientRelay(WsTunnel tunnel) {
+            channel.eventLoop().execute(() -> {
+                if (!relayInstalled) {
+                    ChannelPipeline p = channel.pipeline();
+                    StandaloneRelayHandler relay = new StandaloneRelayHandler(tunnel, this);
+                    if (p.get("handler") != null) {
+                        p.replace("handler", WsTunnel.CLIENT_RELAY_NAME, relay);
+                    } else if (p.get(WsTunnel.CLIENT_RELAY_NAME) == null) {
+                        p.addLast(WsTunnel.CLIENT_RELAY_NAME, relay);
+                    }
+                }
+                channel.config().setAutoRead(true);
+            });
+        }
+    }
+
+    private static final class StandaloneRelayHandler extends ChannelInboundHandlerAdapter {
+
+        private final WsTunnel tunnel;
+        private final StandaloneClientBridge bridge;
+
+        StandaloneRelayHandler(WsTunnel tunnel, StandaloneClientBridge bridge) {
+            this.tunnel = tunnel;
+            this.bridge = bridge;
+        }
+
+        @Override
+        public void handlerAdded(ChannelHandlerContext ctx) {
+            bridge.rebind(ctx);
+        }
+
+        @Override
+        public void channelRead(ChannelHandlerContext ctx, Object msg) {
+            if (!(msg instanceof ByteBuf)) {
+                ReferenceCountUtil.release(msg);
+                return;
+            }
+            tunnel.onClientByteBuf((ByteBuf) msg);
+        }
+
+        @Override
+        public void channelInactive(ChannelHandlerContext ctx) {
+            tunnel.onClientInactive();
+        }
+
+        @Override
+        public void channelWritabilityChanged(ChannelHandlerContext ctx) {
+            tunnel.onClientWritabilityChanged(ctx.channel().isWritable());
+        }
+
+        @Override
+        public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+            log.warnT("log.upstream.ws-client-error", "客户端隧道异常: {0}", String.valueOf(cause));
+            ctx.close();
         }
     }
 }

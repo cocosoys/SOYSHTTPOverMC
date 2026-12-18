@@ -295,6 +295,11 @@ public class HttpOverMcPluginProxy {
         if (plugin.getSniffer() != null) {
             plugin.getSniffer().uninstall();
         }
+        // 关停 WebSocket 隧道共享上游 eventLoop（daemon 线程，弃用后再次使用会按需重建）
+        try {
+            com.github.cocosoys.mc.soyshttpovermc.web.upstream.WsTunnel.shutdown();
+        } catch (Throwable ignored) {
+        }
         if (plugin.getStandaloneServer() != null) {
             try {
                 plugin.getStandaloneServer().shutdown();
@@ -661,6 +666,8 @@ public class HttpOverMcPluginProxy {
 
         this.contractInjector = new ContractInjector(plugin);
         plugin.setWebRegistry(new WebRegistry(plugin.getName(), contractInjector));
+        // 登记表变更（覆盖注册/按 tag 或插件卸载）时主动失效 Web 内容缓存（含 pinned 常驻条目）
+        plugin.getWebRegistry().setContentCache(plugin.getWebContentCache());
         // 契约注入器不再需要反向注入注册表：契约原语（spaFallback 等）统一经 ApiToolkitApi 获取
 
         plugin.setGatewayEventListener(new GatewayEventListener());
@@ -851,19 +858,25 @@ public class HttpOverMcPluginProxy {
         int httpQueue = Math.max(1, coreConfig().getInt("sniffer.http-queue-size", 8));
         int keepAliveIdleSeconds = Math.max(1, coreConfig().getInt("sniffer.keep-alive-idle-seconds", 30));
 
+        // 上游转播路由表：adapter 反射嗅探器（v1_7x/v1_16x/...）的 WebSocket 升级隧道按前缀匹配需要它
+        com.github.cocosoys.mc.soyshttpovermc.web.upstream.UpstreamRegistry upstreams =
+                plugin.getWebRegistry() == null ? null : plugin.getWebRegistry().upstreamRegistry();
+
         // 1) 优先尝试版本兼容嗅探器（adapter v1_7x / v1_6x 经 SPI 注册；版本判断在 adapter 侧）
         HttpSnifferInstaller installer = HttpSnifferInstallers.find();
         if (installer.supported()) {
             HttpSnifferDeps deps = new HttpSnifferDeps(plugin, handler, () -> true,
                     plugin.getMaxBody(), stats, plugin.getGateway(),
-                    getTlsEngineSupplier(), getTlsSslContextSupplier(), trustProxy, httpConcurrency, httpQueue, keepAliveIdleSeconds);
+                    getTlsEngineSupplier(), getTlsSslContextSupplier(), trustProxy, httpConcurrency, httpQueue,
+                    keepAliveIdleSeconds, upstreams);
             try {
                 Object handle = installer.install(deps);
                 if (handle != null) {
                     plugin.setSnifferHandle(handle);
                     log.infoT("log.sniffer.adapter-installed", "已安装版本兼容嗅探器: {0}", installer.id());
-                    log.infoT("log.upstream.ws-scope-limited",
-                            "上游 WebSocket 隧道仅在 core 内置 SocketSniffer 生效；当前版本仅启用普通 HTTP 前缀转播");
+                    log.infoT("log.upstream.ws-scope-extended",
+                            "版本兼容嗅探器({0}) 已启用上游 HTTP/WebSocket 转播（前缀匹配 {1}）",
+                            installer.id(), upstreams == null ? "未注入" : "已注入");
                     return;
                 }
                 log.warnT("log.sniffer.adapter-install-empty",
@@ -897,7 +910,8 @@ public class HttpOverMcPluginProxy {
 
         StandaloneHttpServer server = new StandaloneHttpServer(
                 plugin, handler, plugin.getGateway(), stats,
-                host, port, getTlsEngineSupplier(), maxBody);
+                host, port, getTlsEngineSupplier(), maxBody,
+                plugin.getWebRegistry() == null ? null : plugin.getWebRegistry().upstreamRegistry());
         plugin.setStandaloneServer(server);
         try {
             server.start();

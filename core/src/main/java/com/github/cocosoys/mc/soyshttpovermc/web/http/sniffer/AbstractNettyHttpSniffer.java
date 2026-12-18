@@ -8,6 +8,11 @@ import com.github.cocosoys.mc.soyshttpovermc.web.gateway.GatewayContext;
 import com.github.cocosoys.mc.soyshttpovermc.web.gateway.GatewayFilter;
 import com.github.cocosoys.mc.soyshttpovermc.web.gateway.PolicyResult;
 import com.github.cocosoys.mc.soyshttpovermc.web.http.HttpRequestHandler;
+import com.github.cocosoys.mc.soyshttpovermc.web.upstream.UpgradeTunnel;
+import com.github.cocosoys.mc.soyshttpovermc.web.upstream.UpstreamRegistry;
+import com.github.cocosoys.mc.soyshttpovermc.web.upstream.WsClientBridge;
+import com.github.cocosoys.mc.soyshttpovermc.web.upstream.WsTunnel;
+import com.github.cocosoys.mc.soyshttpovermc.web.upstream.WsTunnelMeta;
 import com.github.cocosoys.mc.soyshttpovermc.util.HttpFrames;
 import com.github.cocosoys.mc.soyshttpovermc.web.proto.FrameProto;
 import lombok.CustomLog;
@@ -56,10 +61,25 @@ public abstract class AbstractNettyHttpSniffer {
     protected static final int MODE_MC = 1;
     protected static final int MODE_HTTP_PLAIN = 2;
     protected static final int MODE_HTTP_TLS = 3;
+    /** 已升级为 WebSocket 隧道（后续由 relay 接管，嗅探器 proxy 已被替换）。 */
+    protected static final int MODE_WS = 4;
 
     private static final String NAME_INJECTOR = "soys-parent-injector";
     private static final String NAME_SNIFFER = "soys-http-sniffer";
     private static final String NAME_SSL = "soys-ssl";
+    /** 握手完成后在客户端 pipeline 中的 relay 名（与 core WsTunnel.CLIENT_RELAY_NAME 一致）。 */
+    private static final String NAME_RELAY = WsTunnel.CLIENT_RELAY_NAME;
+
+    /**
+     * 判定为 HTTP 后要摘除的 MC 协议 handler 名（1.7.10：timeout/legacy_query/splitter/decoder/prepender/encoder；
+     * 高版本同名或由本人按名容错忽略）。
+     *
+     * <p>刻意保留 {@code packet_handler}（NetworkManager 等）：HTTP/WS 连接由嗅探器/relay 吞掉全部入站字节，
+     * MC handler 收不到任何数据；保留它可让 channelInactive 继续完成 MC 侧连接清理（ServerConnection 追踪等）。</p>
+     */
+    private static final String[] MC_HANDLER_NAMES = {
+            "timeout", "legacy_query", "splitter", "decoder", "prepender", "encoder"
+    };
 
     // ===== netty Class 缓存（按类加载器隔离；子类各自静态加载） =====
     private volatile Class<?> C_PIPELINE;
@@ -84,6 +104,8 @@ public abstract class AbstractNettyHttpSniffer {
     private final boolean trustProxy;
     private final int maxBodyBytes;
     private final int keepAliveIdleSeconds;
+    /** 上游转播路由表（WebSocket 升级隧道用）；为 null 时仅做普通 HTTP 处理。 */
+    private final UpstreamRegistry upstreamRegistry;
 
     private final ThreadPoolExecutor executor;
     private final ScheduledExecutorService idleExecutor;
@@ -97,6 +119,10 @@ public abstract class AbstractNettyHttpSniffer {
         int mode = MODE_UNKNOWN;
         boolean httpHandled = false;
         ScheduledFuture<?> idleFuture;
+        /** WebSocket 隧道（选定上游前缀后非空；此后到达嗅探器的字节直接喂给隧道）。 */
+        volatile WsTunnel wsTunnel;
+        /** 当前有效的客户端写回 ctx（relay 安装前为嗅探器 ctx，安装后在 relay 的 handlerAdded 中更新；仅客户端 eventLoop 线程读写）。 */
+        Object activeWriteCtx;
     }
 
     protected AbstractNettyHttpSniffer(HttpSnifferDeps deps) {
@@ -109,6 +135,7 @@ public abstract class AbstractNettyHttpSniffer {
         this.trustProxy = deps.trustProxy();
         this.maxBodyBytes = deps.maxBody();
         this.keepAliveIdleSeconds = Math.max(1, deps.keepAliveIdleSeconds());
+        this.upstreamRegistry = deps.upstreamRegistry();
         String tag = logTag();
         int concurrency = Math.max(1, deps.httpConcurrency());
         int queue = Math.max(1, deps.httpQueue());
@@ -253,6 +280,15 @@ public abstract class AbstractNettyHttpSniffer {
                         log.warnT("log.adapter." + logTag().replace(".", "") + ".parent-inject-failed",
                                 "[adapter/{0}] ParentInjector.channelRead 异常", logTag(), t);
                     }
+                } else if (isForwardableLifecycle(name) || "exceptionCaught".equals(name)) {
+                    // 父代理同样必须全量透传生命周期事件（channelRegistered / channelActive / channelReadComplete 等），
+                    // 否则挂在父 pipeline 首位的代理会吞掉后续事件，影响 accept 链路的初始化。
+                    try {
+                        fireLifecycle(args[0], name, args);
+                    } catch (Throwable t) {
+                        log.warnT("log.adapter." + logTag().replace(".", "") + ".parent-inject-failed",
+                                "[adapter/{0}] ParentInjector.{1} 透传异常", logTag(), name, t);
+                    }
                 }
                 return null;
             }
@@ -264,6 +300,46 @@ public abstract class AbstractNettyHttpSniffer {
     private Object createChildSnifferProxy() {
         SnifferState st = new SnifferState();
         return Proxy.newProxyInstance(nettyLoader, new Class<?>[]{C_INBOUND}, new HttpSnifferInvoker(st));
+    }
+
+    /**
+     * 可由 JDK Proxy 按名反射转发的 ChannelInboundHandler 生命周期事件。
+     * 这些事件的默认语义都是「继续 fire 给 pipeline 中的下一个 handler」，
+     * 代理若直接返回 null 会把事件链掐断（1.7.10 的 ServerConnectionChannel 就是在
+     * channelRegistered 里挂载 MC 全部 handler 的）。
+     */
+    private static boolean isForwardableLifecycle(String name) {
+        return "channelRegistered".equals(name)
+                || "channelUnregistered".equals(name)
+                || "channelActive".equals(name)
+                || "channelInactive".equals(name)
+                || "channelReadComplete".equals(name)
+                || "channelWritabilityChanged".equals(name)
+                || "userEventTriggered".equals(name);
+    }
+
+    /**
+     * 经反射把一次生命周期事件按原名 fire 给下一个 handler。
+     * 参数类型需与 netty 方法签名严格匹配（exceptionCaught 固定为 Throwable，userEventTriggered 固定为 Object）。
+     */
+    private static void fireLifecycle(Object ctx, String name, Object[] args) throws Exception {
+        if ("channelRegistered".equals(name)) {
+            findMethod(ctx.getClass(), "fireChannelRegistered").invoke(ctx);
+        } else if ("channelUnregistered".equals(name)) {
+            findMethod(ctx.getClass(), "fireChannelUnregistered").invoke(ctx);
+        } else if ("channelActive".equals(name)) {
+            findMethod(ctx.getClass(), "fireChannelActive").invoke(ctx);
+        } else if ("channelInactive".equals(name)) {
+            findMethod(ctx.getClass(), "fireChannelInactive").invoke(ctx);
+        } else if ("channelReadComplete".equals(name)) {
+            findMethod(ctx.getClass(), "fireChannelReadComplete").invoke(ctx);
+        } else if ("channelWritabilityChanged".equals(name)) {
+            findMethod(ctx.getClass(), "fireChannelWritabilityChanged").invoke(ctx);
+        } else if ("userEventTriggered".equals(name)) {
+            findMethod(ctx.getClass(), "fireUserEventTriggered", Object.class).invoke(ctx, args[1]);
+        } else if ("exceptionCaught".equals(name)) {
+            findMethod(ctx.getClass(), "fireExceptionCaught", Throwable.class).invoke(ctx, (Throwable) args[1]);
+        }
     }
 
     private final class HttpSnifferInvoker implements InvocationHandler {
@@ -282,6 +358,12 @@ public abstract class AbstractNettyHttpSniffer {
                 } else if ("channelInactive".equals(name)) {
                     cancelIdle();
                     st.buf = null;
+                    WsTunnel tunnel = st.wsTunnel;
+                    if (tunnel != null) {
+                        // 握手阶段（relay 尚未安装）客户端就断开：通知隧道关闭上游
+                        tunnel.onClientInactive();
+                    }
+                    fireLifecycle(args[0], name, args);
                 } else if ("exceptionCaught".equals(name)) {
                     if (st.mode == MODE_MC) {
                         Object ctx = args[0];
@@ -290,6 +372,19 @@ public abstract class AbstractNettyHttpSniffer {
                     } else {
                         closeChannel((Object) args[0]);
                     }
+                } else if ("channelWritabilityChanged".equals(name)) {
+                    WsTunnel tunnel = st.wsTunnel;
+                    if (tunnel != null) {
+                        Object ch = channel(args[0]);
+                        boolean writable = Boolean.TRUE.equals(findMethod(ch.getClass(), "isWritable").invoke(ch));
+                        tunnel.onClientWritabilityChanged(writable);
+                    }
+                    fireLifecycle(args[0], name, args);
+                } else if (isForwardableLifecycle(name)) {
+                    // 子代理全量生命周期透传：channelRegistered / channelActive / channelReadComplete 等
+                    // 必须按默认语义继续 fire 给下一个 handler（1.7.10 的 MC handler 链正是在
+                    // channelRegistered → ServerConnectionChannel.initChannel 时挂载的）。
+                    fireLifecycle(args[0], name, args);
                 }
             } catch (Throwable t) {
                 log.warnT("log.adapter." + logTag().replace(".", "") + ".callback-failed",
@@ -305,6 +400,18 @@ public abstract class AbstractNettyHttpSniffer {
         // ===== 核心：嗅探首包三分流 =====
 
         private void onChannelRead(Object ctx, Object msg) throws Exception {
+            // WebSocket 隧道已选定：relay 安装前的窗口期（或尚未替换 handler 时）字节直接喂给隧道
+            WsTunnel tunnel = st.wsTunnel;
+            if (tunnel != null) {
+                if (C_BYTEBUF.isInstance(msg)) {
+                    byte[] b = toBytes(msg);
+                    release(msg);
+                    tunnel.onClientBytes(b);
+                } else {
+                    release(msg);
+                }
+                return;
+            }
             if (st.mode == MODE_MC) {
                 fireChannelRead(ctx, msg);
                 return;
@@ -330,6 +437,7 @@ public abstract class AbstractNettyHttpSniffer {
                 switch (c) {
                     case MODE_HTTP_TLS:
                         st.mode = MODE_HTTP_TLS;
+                        removeMcHandlers(ctx);
                         upgradeToTls(ctx);
                         return;
                     case MODE_MC:
@@ -337,6 +445,7 @@ public abstract class AbstractNettyHttpSniffer {
                         return;
                     case MODE_HTTP_PLAIN:
                         st.mode = MODE_HTTP_PLAIN;
+                        removeMcHandlers(ctx);
                         break;
                     default:
                         if (st.buf.size() > 64 * 1024) {
@@ -368,6 +477,26 @@ public abstract class AbstractNettyHttpSniffer {
                     st.httpHandled = false;
                     setAutoRead(ctx, true);
                 }
+            }
+        }
+
+        /**
+         * 判定为 HTTP 后摘除 MC 协议 handler（按名容错；保留 packet_handler 以便 channelInactive 仍能完成 MC 侧清理）。
+         * 必须在判定 HTTP 的同一 eventLoop 回调内调用（此时 pipeline 变更无并发）。
+         */
+        private void removeMcHandlers(Object ctx) {
+            try {
+                Object pipe = channelPipeline(ctx);
+                for (String h : MC_HANDLER_NAMES) {
+                    try {
+                        Object existing = findMethod(pipe.getClass(), "get", String.class).invoke(pipe, h);
+                        if (existing != null) {
+                            findMethod(pipe.getClass(), "remove", String.class).invoke(pipe, h);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            } catch (Throwable ignored) {
             }
         }
 
@@ -446,6 +575,25 @@ public abstract class AbstractNettyHttpSniffer {
             if (p.headers != null) {
                 p.headers.put(ApiRequestContext.HEADER_REMOTE_IP, ip);
             }
+
+            // WebSocket 升级隧道：命中上游前缀则接管为长连接（与 core SocketSniffer 行为一致）。
+            // 必须在这里 return —— 一旦继续走 handler.handle，101 会被当成普通 HTTP 响应写回，
+            // 浏览器判定握手失败并无限重连。
+            UpstreamRegistry upstreams = upstreamRegistry;
+            if (upstreams != null && UpgradeTunnel.isWebSocketUpgrade(p.headers)) {
+                UpstreamRegistry.Route route = upstreams.match(p.path);
+                if (route != null && route.getTarget().isWebsocket()) {
+                    WsTunnelMeta meta = new WsTunnelMeta(tls, p.method, p.path, ip, p.headers,
+                            route.getTarget(), route.getPrefix(), NAME_SNIFFER);
+                    AdapterClientBridge clientBridge = new AdapterClientBridge(ctx, st, tls);
+                    WsTunnel tunnel = WsTunnel.start(meta, clientBridge);
+                    st.mode = MODE_WS;
+                    st.wsTunnel = tunnel;
+                    code = 101;
+                    return;
+                }
+            }
+
             FrameProto.HttpResponseFrame resp = handler.handle(p.method, p.path, p.headers, p.body);
             code = resp.getStatusCode();
             byte[] body = resp.getBody().toByteArray();
@@ -651,6 +799,184 @@ public abstract class AbstractNettyHttpSniffer {
         } catch (Throwable ignored) {
         }
         return "0.0.0.0";
+    }
+
+    // ===== 适配层 WebSocket 客户端桥（反射操作 relocated netty） =====
+
+    /**
+     * 适配层客户端桥：引擎回调可能位于共享上游 eventLoop 线程，这里所有对客户端
+     * pipeline/channel 的操作都经 relocated {@code channel.eventLoop().execute(...)} 切回客户端 eventLoop。
+     */
+    private final class AdapterClientBridge implements WsClientBridge {
+        private final Object ctx;
+        private final SnifferState st;
+        private final boolean tls;
+
+        AdapterClientBridge(Object ctx, SnifferState st, boolean tls) {
+            this.ctx = ctx;
+            this.st = st;
+            this.tls = tls;
+        }
+
+        @Override
+        public boolean isTls() {
+            return tls;
+        }
+
+        @Override
+        public void writeToClient(final byte[] data) {
+            if (data == null || data.length == 0) {
+                return;
+            }
+            runOnClientEventLoop(ctx, () -> {
+                try {
+                    Object buf = findMethod(C_UNPOOLED, "wrappedBuffer", byte[].class).invoke(null, (Object) data);
+                    Object target;
+                    if (tls) {
+                        target = st.activeWriteCtx != null ? st.activeWriteCtx : ctx;
+                        findMethod(target.getClass(), "writeAndFlush", Object.class).invoke(target, buf);
+                    } else {
+                        Object pipe = channelPipeline(ctx);
+                        target = findMethod(pipe.getClass(), "firstContext").invoke(pipe);
+                        findMethod(target.getClass(), "writeAndFlush", Object.class).invoke(target, buf);
+                    }
+                } catch (Throwable t) {
+                    log.warnT("log.adapter." + logTag().replace(".", "") + ".ws-write-failed",
+                            "[adapter/{0}] WebSocket 写回客户端失败: {1}", logTag(), String.valueOf(t));
+                }
+            });
+        }
+
+        @Override
+        public void closeClient() {
+            runOnClientEventLoop(ctx, () -> closeChannel(ctx));
+        }
+
+        @Override
+        public void setClientAutoRead(final boolean autoRead) {
+            runOnClientEventLoop(ctx, () -> {
+                try {
+                    setAutoRead(ctx, autoRead);
+                } catch (Throwable ignored) {
+                }
+            });
+        }
+
+        @Override
+        public boolean isClientWritable() {
+            try {
+                Object ch = channel(ctx);
+                return Boolean.TRUE.equals(findMethod(ch.getClass(), "isWritable").invoke(ch));
+            } catch (Throwable t) {
+                return true;
+            }
+        }
+
+        @Override
+        public boolean isClientActive() {
+            try {
+                Object ch = channel(ctx);
+                return Boolean.TRUE.equals(findMethod(ch.getClass(), "isActive").invoke(ch));
+            } catch (Throwable t) {
+                return false;
+            }
+        }
+
+        @Override
+        public void installClientRelay(final WsTunnel tunnel) {
+            runOnClientEventLoop(ctx, () -> {
+                try {
+                    Object pipe = channelPipeline(ctx);
+                    Object relay = createRelayProxy(tunnel, st);
+                    Object existing = null;
+                    try {
+                        existing = findMethod(pipe.getClass(), "get", String.class).invoke(pipe, NAME_SNIFFER);
+                    } catch (Throwable ignored) {
+                    }
+                    if (existing != null) {
+                        findMethod(pipe.getClass(), "replace", String.class, String.class, C_HANDLER)
+                                .invoke(pipe, NAME_SNIFFER, NAME_RELAY, relay);
+                    } else {
+                        Object relayExisting = null;
+                        try {
+                            relayExisting = findMethod(pipe.getClass(), "get", String.class).invoke(pipe, NAME_RELAY);
+                        } catch (Throwable ignored) {
+                        }
+                        if (relayExisting == null) {
+                            findMethod(pipe.getClass(), "addLast", String.class, C_HANDLER)
+                                    .invoke(pipe, NAME_RELAY, relay);
+                        }
+                    }
+                    // 切换完成后再恢复读取，避免窗口期丢字节
+                    setAutoRead(ctx, true);
+                } catch (Throwable t) {
+                    log.warnT("log.adapter." + logTag().replace(".", "") + ".ws-relay-failed",
+                            "[adapter/{0}] 安装 WebSocket relay 失败: {1}", logTag(), String.valueOf(t));
+                    closeChannel(ctx);
+                }
+            });
+        }
+    }
+
+    /** 构造客户端 relay handler 代理（裸字节透传：客户端 ↔ 隧道引擎）。 */
+    private Object createRelayProxy(final WsTunnel tunnel, final SnifferState st) {
+        return Proxy.newProxyInstance(nettyLoader, new Class<?>[]{C_INBOUND}, new InvocationHandler() {
+            @Override
+            public Object invoke(Object proxy, Method method, Object[] args) {
+                String name = method.getName();
+                try {
+                    if ("handlerAdded".equals(name)) {
+                        st.activeWriteCtx = args[0];
+                    } else if ("channelRead".equals(name)) {
+                        Object msg = args[1];
+                        if (C_BYTEBUF.isInstance(msg)) {
+                            byte[] b = toBytes(msg);
+                            release(msg);
+                            tunnel.onClientBytes(b);
+                        } else {
+                            release(msg);
+                        }
+                    } else if ("channelInactive".equals(name)) {
+                        tunnel.onClientInactive();
+                        try {
+                            fireLifecycle(args[0], name, args);
+                        } catch (Throwable ignored) {
+                        }
+                    } else if ("channelWritabilityChanged".equals(name)) {
+                        Object ch = channel(args[0]);
+                        boolean writable = Boolean.TRUE.equals(findMethod(ch.getClass(), "isWritable").invoke(ch));
+                        tunnel.onClientWritabilityChanged(writable);
+                        fireLifecycle(args[0], name, args);
+                    } else if ("exceptionCaught".equals(name)) {
+                        log.warnT("log.upstream.ws-client-error", "客户端隧道异常: {0}", String.valueOf(args[1]));
+                        closeChannel(args[0]);
+                    } else if (isForwardableLifecycle(name)) {
+                        fireLifecycle(args[0], name, args);
+                    }
+                } catch (Throwable t) {
+                    log.warnT("log.adapter." + logTag().replace(".", "") + ".callback-failed",
+                            "[adapter/{0}] WebSocket relay 回调异常({1})", logTag(), name, t);
+                }
+                return null;
+            }
+        });
+    }
+
+    /** 把 Runnable 投递到 ctx 所属 channel 的 eventLoop（跨 relocated netty 反射 invoke execute）。 */
+    private static void runOnClientEventLoop(Object ctx, Runnable task) {
+        try {
+            Object ch = channel(ctx);
+            Object loop = findMethod(ch.getClass(), "eventLoop").invoke(ch);
+            findMethod(loop.getClass(), "execute", Runnable.class).invoke(loop, task);
+        } catch (Throwable t) {
+            task.run();
+        }
+    }
+
+    /** 经 channel().pipeline() 取 pipeline（ctx 被 replace/remove 后仍能拿到当前 pipeline）。 */
+    private static Object channelPipeline(Object ctx) throws Exception {
+        Object ch = channel(ctx);
+        return findMethod(ch.getClass(), "pipeline").invoke(ch);
     }
 
     // ===== 反射工具 =====

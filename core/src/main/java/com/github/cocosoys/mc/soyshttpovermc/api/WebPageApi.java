@@ -14,6 +14,10 @@ import java.io.File;
  * 能力组 2：网页登记（委托 {@link WebRegistry}）。
  * 由 {@link SoysHttpOverMcApi#getWebPage()} 跳转获取。
  *
+ * <p><b>扩展声明页</b>（{@code declarePage} / {@code listDeclaredPages} / {@code unregisterDeclaredPagesByTag}）：
+ * 供插件申报 SPA 路由等非物理文件的可打开页面（{@link WebRegistry.DeclaredPage} 独立表，仅用于
+ * {@code /soyshttp pages} 检索展示，不参与内容伺服/缓存/权限，不改变 {@code listEntries()}）。</p>
+ *
  * <p><b>极简便捷登记</b>（本类最上方一组）：所有单/双参数方法均自动识别调用插件（owner），
  * 失败时按返回类型返回 null / 0 / false，不抛异常，便于快速登记。</p>
  */
@@ -104,6 +108,61 @@ public interface WebPageApi {
      * @return 实际登记成功的 {@link WebRegistry.Entry} 集合（LinkedHashSet 保持扫描顺序）；目录无效/owner 无法识别返回 null，合法但空目录返回空集合
      */
     java.util.Set<WebRegistry.Entry> registerDirectory(File dir);
+
+    // ================================================================
+    // 扩展声明页（DeclaredPage：SPA 路由等非物理文件页面）
+    // ================================================================
+
+    /**
+     * 极简声明页面（SPA 路由等非物理文件页面）：仅传路由与说明，owner 沿调用栈自动识别，无 tag。
+     * 语义见 {@link #declarePage(Plugin, String, String, String)}。
+     *
+     * @return 登记成功的 {@link WebRegistry.DeclaredPage}；失败返回 null
+     */
+    WebRegistry.DeclaredPage declarePage(String route, String description);
+
+    /**
+     * 声明页面（显式 owner，无 tag）。语义见 {@link #declarePage(Plugin, String, String, String)}。
+     *
+     * @return 登记成功的 {@link WebRegistry.DeclaredPage}；失败返回 null
+     */
+    WebRegistry.DeclaredPage declarePage(Plugin owner, String route, String description);
+
+    /**
+     * 声明页面（显式 owner + 来源 tag）：SPA 路由等由前端路由承接、不是物理文件的页面。
+     * <ul>
+     *   <li><b>路径规范</b>：{@code route} 自动补前导斜杠；不以 {@code /web/plugins/} 开头时自动补
+     *       {@code /web/plugins/<owner>} 前缀；已以 {@code /web/plugins/} 开头则必须落在本 owner 命名空间内
+     *       （原样使用）；不允许 http(s):// 或 // 站外地址；</li>
+     *   <li><b>冲突规则</b>：同 owner 重复声明同一 path → 幂等覆盖；与其它 owner 的声明页或物理登记项
+     *       同 path → 拒绝返回 null 并 warn；</li>
+     *   <li><b>语义边界</b>：声明页仅用于 {@code /soyshttp pages} 检索展示（默认视图即全部声明页），
+     *       不参与内容伺服/缓存/权限判定，也不改变 {@code WebRegistry.listEntries()}（ERP 网页管理表格不变）；
+     *       {@link #unregisterByTag(String)} 与 {@link #unregisterPluginPages(String)} 会一并清理声明页。</li>
+     * </ul>
+     *
+     * @param owner       所属插件（不能为空）
+     * @param route       路由路径（如 {@code /gift-shop}）
+     * @param description 页面说明（可为 null）
+     * @param tag         来源 tag（可为 null；供按 tag 精确卸载）
+     * @return 登记成功的 {@link WebRegistry.DeclaredPage}；失败返回 null
+     */
+    WebRegistry.DeclaredPage declarePage(Plugin owner, String route, String description, String tag);
+
+    /**
+     * 列出全部扩展声明页（按 path 排序）。
+     */
+    java.util.List<WebRegistry.DeclaredPage> listDeclaredPages();
+
+    /**
+     * 列出指定 owner 的扩展声明页（按 path 排序）。
+     */
+    java.util.List<WebRegistry.DeclaredPage> listDeclaredPages(Plugin owner);
+
+    /**
+     * 按来源 tag 卸载扩展声明页，返回卸载数量。
+     */
+    int unregisterDeclaredPagesByTag(String tag);
 
     // ================================================================
     // 完整版登记（显式 owner / 全部参数）

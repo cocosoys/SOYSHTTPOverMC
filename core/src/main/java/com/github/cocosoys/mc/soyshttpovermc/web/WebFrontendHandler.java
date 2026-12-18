@@ -352,7 +352,12 @@ public class WebFrontendHandler {
         if (page.redirectTo != null) {
             return HttpFrames.redirect(page.redirectCode > 0 ? page.redirectCode : 302, page.redirectTo);
         }
-        byte[] pageBody = loadBytes(page.path, page.getDiskFile(), page::resolveBytes);
+        // 内存直存内容（registerPage 直接给字节）本身就在内存中，且可在运行期被重新登记整体替换：
+        // 不经过 Web 内容缓存，避免 pinned 常驻缓存（无 TTL/无淘汰）或 60s LRU 在重新登记后仍返回旧字节。
+        // 磁盘文件 / jar 资源（按需读取）仍走缓存（磁盘支持 lastModified 热替换判定）。
+        byte[] pageBody = page.hasInlineContent()
+                ? page.resolveBytes()
+                : loadBytes(page.path, page.getDiskFile(), page::resolveBytes);
         if (contractInjector != null) {
             pageBody = contractInjector.maybeInject(page.path, page.ownerPlugin, pageBody);
             if (pageBody != null && isHtmlContentType(page.effectiveContentType())) {

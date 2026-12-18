@@ -211,6 +211,25 @@ protected String resourceRoot() { return "dist"; }   // 自动托管 dist
 
 > 三个钩子仅在 `resourceRoot()` 非空时生效。
 
+### 8.5.1 扩展声明页（registerDeclaredPages / declarePage）
+
+`resourceRoot()` 托管的是物理文件；Vue/SPA 路由等非物理文件的可打开页面，用声明页钩子由扩展**自行申报**：
+
+- 覆写 `protected void registerDeclaredPages()`，在其内调用 `declarePage(route, description)`；
+- `registerPages()` 在目录托管与 `setSpaFallback` 之后调用该钩子（即使 `resourceRoot()` 为空也会调用）；
+- `declarePage(route, description)` 自动带 owner（`getOwner()`）与来源 tag `expansion:<identifier>`，`unregisterPages()` 经 `unregisterByTag(tag)` 一并卸载，子类无需写注销逻辑；
+- `route` 自动补 `/web/plugins/<owner>` 前缀（如 `/gift-shop` → `/web/plugins/<owner>/gift-shop`）；已带本 owner 的 `/web/plugins/` 前缀则原样使用；不合法的站外地址或越界命名空间返回 `null`；
+- 声明页仅用于 `/soyshttp pages` 展示（无参默认视图只列声明页；`all` 在末尾追加“扩展声明页”分区），不参与伺服/缓存/权限，ERP 网页管理表格不变。
+
+示例（礼品阁玩家侧商城 H5，前端 vue-router 路由 `/gift-shop`）：
+
+```java
+@Override
+protected void registerDeclaredPages() {
+    declarePage("/gift-shop", "礼品阁商城（玩家侧页面）");
+}
+```
+
 ## 8.6 CORS 声明（cors）
 
 `cors()` 返回 `CorsSpec[]`，非空时 `registerCors()` 逐条自动注册；默认 `null` = 无 CORS。

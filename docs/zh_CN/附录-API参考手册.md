@@ -71,6 +71,8 @@ SoysHttpOverMcApi api = HttpOverMcPlugin.getInstance().getApi();
 | `void unregisterPluginPages(String pluginName)` / `int unregisterByTag(String tag)` / `void unregisterCors(String pluginName)` | 按插件名 / 来源 tag / CORS 卸载 |
 | `void setIndexRule(String ownerName, boolean enabled, String indexFile)` / `removeIndexRule(String ownerName)` | 目录索引兜底规则（默认全局启用，目标 `index`） |
 | `void setSpaFallback(String ownerName, boolean enabled)` / `removeSpaFallback(String ownerName)` | SPA 回退声明（无扩展名路径回退 index.html，带扩展名仍 404） |
+| `DeclaredPage declarePage(String route, String description)` / `declarePage(Plugin owner, String route, String description [, String tag])` | 扩展声明页（SPA 路由等非物理文件页面；自动补 `/web/plugins/<owner>` 前缀；同 owner 幂等覆盖、跨 owner 冲突拒绝）。`DeclaredPage` 字段：`ownerPlugin` / `path` / `route` / `description` / `tags` |
+| `List<DeclaredPage> listDeclaredPages()` / `listDeclaredPages(Plugin owner)` / `int unregisterDeclaredPagesByTag(String tag)` | 列出全部 / 指定 owner 的声明页（按 path 排序）；按 tag 卸载声明页 |
 
 > 非 GET 静态响应、昵称+描述+**权限**等全参重载在 `WebRegistry` 层提供（如 `registerPage(owner, path, httpMethod, content, contentType, force, desc, nicknames, permissions)` / `registerCors(...)` / `registerRedirect(...)` / `registerProxyRedirect(...)`），门面 `WebPageApi` 未逐位转发——需要这些能力时直接操作 `WebRegistry`（详见第 3 章 3.2 / 3.5）。
 
@@ -175,7 +177,7 @@ SoysHttpOverMcApi api = HttpOverMcPlugin.getInstance().getApi();
 /soyshttp eula | status | report | reload | help [子指令|页码]
 /soyshttp key <主体>
 /soyshttp send <url|/page> [显示文字] [玩家]
-/soyshttp pages [all] [页码]
+/soyshttp pages [all] [页码]     # 无参仅列扩展声明页；all=全部登记项+扩展声明页
 /soyshttp api [插件名]
 /soyshttp tokens
 /soyshttp lang [代码]            # lang sources on|off|download|update|remove|info <索引>

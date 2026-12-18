@@ -71,6 +71,8 @@ Also: `registerReloadHook(ReloadHttpConfigHandler)` registers a reload hook (ref
 | `void unregisterPluginPages(String pluginName)` / `int unregisterByTag(String tag)` / `void unregisterCors(String pluginName)` | unregister by plugin / source tag / CORS |
 | `void setIndexRule(String ownerName, boolean enabled, String indexFile)` / `removeIndexRule(String ownerName)` | directory-index fallback rule (globally enabled by default, target `index`) |
 | `void setSpaFallback(String ownerName, boolean enabled)` / `removeSpaFallback(String ownerName)` | SPA fallback declaration (extension-less → index.html; extension-bearing → still 404) |
+| `DeclaredPage declarePage(String route, String description)` / `declarePage(Plugin owner, String route, String description [, String tag])` | extension-declared page (non-file pages such as SPA routes; auto-prefixes `/web/plugins/<owner>`; same-owner is idempotent, cross-owner conflicts are rejected). `DeclaredPage` fields: `ownerPlugin` / `path` / `route` / `description` / `tags` |
+| `List<DeclaredPage> listDeclaredPages()` / `listDeclaredPages(Plugin owner)` / `int unregisterDeclaredPagesByTag(String tag)` | list all / one owner's declared pages (sorted by path); unload declared pages by tag |
 
 > Full overloads carrying non-GET methods, nickname + description + **permissions**, CORS and redirects live in **`WebRegistry`** (e.g. `registerPage(owner, path, httpMethod, content, contentType, force, desc, nicknames, permissions)` / `registerCors(...)` / `registerRedirect(...)` / `registerProxyRedirect(...)`); the facade `WebPageApi` does not forward every overload — reach into `WebRegistry` for those (see Chapter 3, 3.2 / 3.5).
 
@@ -175,7 +177,7 @@ All live in `com.github.cocosoys.mc.soyshttpovermc.api.event`; events are **nest
 /soyshttp eula | status | report | reload | help [subcommand|page]
 /soyshttp key <subject>
 /soyshttp send <url|/page> [display text] [player]
-/soyshttp pages [all] [page]
+/soyshttp pages [all] [page]     # no args: extension-declared pages only; all: all registered items + declared pages
 /soyshttp api [pluginName]
 /soyshttp tokens
 /soyshttp lang [code]            # lang sources on|off|download|update|remove|info <index>

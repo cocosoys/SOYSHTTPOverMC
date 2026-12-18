@@ -148,6 +148,25 @@ Companion index / SPA hooks:
 
 > All three hooks take effect only when `resourceRoot()` is non-null.
 
+### 8.5.1 Declared Pages (registerDeclaredPages / declarePage)
+
+`resourceRoot()` hosts physical files; openable non-file pages such as Vue/SPA routes are **declared by the extension itself** through the declared-page hook:
+
+- Override `protected void registerDeclaredPages()` and call `declarePage(route, description)` inside;
+- `registerPages()` invokes this hook after directory hosting and `setSpaFallback` (it is also invoked when `resourceRoot()` is null);
+- `declarePage(route, description)` adds the owner (`getOwner()`) and the source tag `expansion:<identifier>` automatically; `unregisterPages()` unloads them via `unregisterByTag(tag)`, so subclasses need no unregister code;
+- `route` gets the `/web/plugins/<owner>` prefix automatically (e.g. `/gift-shop` → `/web/plugins/<owner>/gift-shop`); a path already carrying this owner's `/web/plugins/` prefix is used as-is; external URLs or foreign namespaces are rejected (`null`);
+- Declared pages are used only for `/soyshttp pages` display (the no-arg view lists declared pages only; `all` appends a "Declared pages" section at the end). They take no part in serving, caching or permissions, and the ERP web management table is unchanged.
+
+Example (GiftLoft player-facing shop H5, front-end vue-router route `/gift-shop`):
+
+```java
+@Override
+protected void registerDeclaredPages() {
+    declarePage("/gift-shop", "GiftLoft shop (player-facing page)");
+}
+```
+
 ## 8.6 CORS Declaration (cors)
 
 `cors()` returns `CorsSpec[]`; when non-null, `registerCors()` registers each entry; default `null` = no CORS.

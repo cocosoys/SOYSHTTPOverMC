@@ -75,6 +75,12 @@ public class WebRegistry {
      */
     private final Set<String> spaFallbacks = ConcurrentHashMap.newKeySet();
     /**
+     * 扩展声明页（SPA 路由等非物理文件页面）：key = 规范化后的完整 URL path，value = DeclaredPage。
+     * 与 {@link #pages} 隔离：不参与内容伺服/缓存/权限判定，仅供 /soyshttp pages 检索展示；
+     * {@link #unregisterPlugin} 与 {@link #unregisterByTag} 一并清理。
+     */
+    private final Map<String, DeclaredPage> declaredPages = new ConcurrentHashMap<>();
+    /**
      * 别名路由（pages.alias 等）：key = 别名路径（规范化），value = 真实目标路径。
      * 按 owner 分桶（{@link #ownerAliases}），全局合并视图 {@link #aliasRoutes} 供解析 O(1) 查询。
      * 解析语义（已与产品确认）：内部映射——别名命中后 URL 不变，按真实路径走完整解析
@@ -104,10 +110,38 @@ public class WebRegistry {
      */
     private final ContractInjector contractInjector;
 
+    /**
+     * Web 内容缓存（可选注入；装配顺序为先 initWebCache 再构造本类，经 {@link #setContentCache} 绑定）。
+     * 仅供登记表发生覆盖/卸载时失效受影响路径的缓存条目；为 null（无缓存运行）时全部失效调用为空操作。
+     */
+    private volatile WebContentCache contentCache;
+
 
     public WebRegistry(String hostName, ContractInjector contractInjector) {
         this.hostName = hostName == null ? "" : hostName;
         this.contractInjector = contractInjector;
+    }
+
+    /**
+     * 绑定 Web 内容缓存：此后登记表覆盖注册 / 按插件或 tag 卸载时会主动失效受影响路径的缓存
+     * （包括常驻 pinned 条目与 LRU 条目），避免重新登记后仍返回旧字节直到重启或 TTL 过期。
+     */
+    public void setContentCache(WebContentCache contentCache) {
+        this.contentCache = contentCache;
+    }
+
+    private void evictCache(String path) {
+        WebContentCache c = this.contentCache;
+        if (c != null && path != null && !path.isEmpty()) {
+            c.evict(path);
+        }
+    }
+
+    private void evictCacheAll(java.util.Collection<String> paths) {
+        WebContentCache c = this.contentCache;
+        if (c != null && paths != null && !paths.isEmpty()) {
+            c.evictAll(paths);
+        }
     }
 
     /**
@@ -378,6 +412,11 @@ public class WebRegistry {
             return null;
         }
         table.put(key, e);
+        // 登记表变更 → 失效该路径的 Web 内容缓存（含常驻 pinned 与 LRU）；被覆盖的旧条目路径若不同也一并失效
+        if (old != null) {
+            evictCache(old.path);
+        }
+        evictCache(e.path);
         // 契约文件登记时解析 exclude 声明并缓存（jar/内存内容登记时读；
         // 磁盘惰性资源内容登记时不可用，由响应时 ContractInjector.maybeInject 兜底）
         if (contractInjector != null && ContractInjector.CONTRACT_FILE_NAME.equals(fileNameOf(e.path))) {
@@ -1112,13 +1151,28 @@ public class WebRegistry {
      */
     public void unregisterPlugin(String pluginName) {
         if (pluginName == null || pluginName.isEmpty()) return;
+        // 先收集被移除条目的路径，移除后统一失效 Web 内容缓存（含 pinned 常驻条目）
+        List<String> evictPaths = new ArrayList<>();
         int n = pages.size();
-        pages.entrySet().removeIf(e -> pluginName.equals(e.getValue().ownerPlugin));
+        pages.entrySet().removeIf(e -> {
+            if (pluginName.equals(e.getValue().ownerPlugin)) {
+                evictPaths.add(e.getValue().path);
+                return true;
+            }
+            return false;
+        });
         int removed = n - pages.size();
         // 一并清理该插件的参数化路由（{name} 模板路由）
         int pn = parameterizedPages.size();
-        parameterizedPages.entrySet().removeIf(e -> pluginName.equals(e.getValue().ownerPlugin));
+        parameterizedPages.entrySet().removeIf(e -> {
+            if (pluginName.equals(e.getValue().ownerPlugin)) {
+                evictPaths.add(e.getValue().path);
+                return true;
+            }
+            return false;
+        });
         int pRemoved = pn - parameterizedPages.size();
+        evictCacheAll(evictPaths);
         // 一并清理该插件的网络页
         int netRemoved = (int) networkPages.entrySet().stream()
                 .filter(e -> pluginName.equals(e.getValue().ownerPlugin)).count();
@@ -1141,6 +1195,8 @@ public class WebRegistry {
         spaFallbacks.remove(pluginName);
         // 一并清理该插件的别名路由（owner 分桶；防插件禁用后别名残留）
         removeAliases(pluginName);
+        // 一并清理该插件的扩展声明页（SPA 路由等虚拟页）
+        declaredPages.entrySet().removeIf(e -> pluginName.equals(e.getValue().ownerPlugin));
     }
 
     /**
@@ -1153,18 +1209,36 @@ public class WebRegistry {
     public int unregisterByTag(String tag) {
         if (tag == null || tag.isEmpty()) return 0;
         int total = 0;
+        // 先收集被移除条目的路径，移除后统一失效 Web 内容缓存（含 pinned 常驻条目）
+        List<String> evictPaths = new ArrayList<>();
         int n = pages.size();
-        pages.entrySet().removeIf(e -> hasTag(e.getValue().tags, tag));
+        pages.entrySet().removeIf(e -> {
+            if (hasTag(e.getValue().tags, tag)) {
+                evictPaths.add(e.getValue().path);
+                return true;
+            }
+            return false;
+        });
         total += n - pages.size();
         int pn = parameterizedPages.size();
-        parameterizedPages.entrySet().removeIf(e -> hasTag(e.getValue().tags, tag));
+        parameterizedPages.entrySet().removeIf(e -> {
+            if (hasTag(e.getValue().tags, tag)) {
+                evictPaths.add(e.getValue().path);
+                return true;
+            }
+            return false;
+        });
         total += pn - parameterizedPages.size();
+        evictCacheAll(evictPaths);
         int nn = nicknameIndex.size();
         nicknameIndex.entrySet().removeIf(e -> hasTag(e.getValue().tags, tag));
         total += nn - nicknameIndex.size();
         int netN = networkPages.size();
         networkPages.entrySet().removeIf(e -> hasTag(e.getValue().tags, tag));
         total += netN - networkPages.size();
+        int dpN = declaredPages.size();
+        declaredPages.entrySet().removeIf(e -> hasTag(e.getValue().tags, tag));
+        total += dpN - declaredPages.size();
         if (total > 0) {
             log.infoT("log.web.unregister-tag", "按 tag 卸载网页: tag={0} 共 {1} 个", tag, total);
         }
@@ -1241,6 +1315,118 @@ public class WebRegistry {
         out.addAll(parameterizedPages.values());
         out.sort((a, b) -> a.path.compareTo(b.path));
         return out;
+    }
+
+    // ===== 扩展声明页（DeclaredPage：SPA 路由等非物理文件页面） =====
+
+    /**
+     * 声明一个扩展页面（SPA 路由等非物理文件页面；无 tag）。
+     * 语义见 {@link #declarePage(Plugin, String, String, String)}。
+     */
+    public DeclaredPage declarePage(Plugin owner, String route, String description) {
+        return declarePage(owner, route, description, null);
+    }
+
+    /**
+     * 声明一个扩展页面（SPA 路由等由前端路由承接、不是物理文件的页面）。
+     *
+     * <p><b>路径规范</b>：{@code route} 先补前导斜杠；</p>
+     * <ul>
+     *   <li>不以 {@code /web/plugins/} 开头：最终 {@code path} = {@code /web/plugins/<owner>/<route>}
+     *       （与普通登记同一 {@link #resolvePath} 口径；主插件不加前缀）；</li>
+     *   <li>已以 {@code /web/plugins/} 开头：必须落在本 owner 命名空间（{@code /web/plugins/<owner>}）
+     *       或主插件名下，否则拒绝（返回 null）；合法时原样作为最终 {@code path}；</li>
+     *   <li>不允许站外 URL（http:// / https:// / //）。</li>
+     * </ul>
+     *
+     * <p><b>冲突规则</b>：同一 owner 重复声明同一 path → 幂等覆盖；与其它 owner 的声明页或物理登记项
+     * 同 path → 拒绝（返回 null 并 warn）。本表不参与内容伺服/缓存/权限，仅用于 /soyshttp pages 展示；
+     * {@link #unregisterPlugin(String)} 与 {@link #unregisterByTag(String)} 一并清理。</p>
+     *
+     * @param owner       所属插件（不能为空）
+     * @param route       路由路径（如 {@code /gift-shop}；可为空？否，空返回 null）
+     * @param description 页面说明（可为 null）
+     * @param tag         来源 tag（可为 null；供 {@link #unregisterByTag(String)} 精确卸载）
+     * @return 登记成功的 {@link DeclaredPage}；参数非法/命名空间不符/路径被其它 owner 占用返回 null
+     */
+    public DeclaredPage declarePage(Plugin owner, String route, String description, String tag) {
+        String ownerName = owner == null ? null : owner.getName();
+        if (ownerName == null || ownerName.isEmpty()) return null;
+        String r = route == null ? "" : route.trim();
+        if (r.isEmpty()) return null;
+        if (r.startsWith("http://") || r.startsWith("https://") || r.startsWith("//")) return null;
+        if (!r.startsWith("/")) r = "/" + r;
+        String full;
+        if (r.startsWith("/web/plugins/")) {
+            String base = "/web/plugins/" + ownerName;
+            boolean own = r.equals(base) || r.startsWith(base + "/");
+            if (!own && !ownerName.equals(hostName)) {
+                log.warnT("log.web.declare-page-foreign",
+                        "扩展声明页路径不属于当前插件命名空间，已拒绝: owner={0} route={1}", ownerName, r);
+                return null;
+            }
+            full = r;
+        } else {
+            full = resolvePath(ownerName, r, false);
+        }
+        Entry physical = pages.get("GET " + full);
+        if (physical != null && !ownerName.equals(physical.ownerPlugin)) {
+            log.warnT("log.web.declare-page-conflict",
+                    "扩展声明页路径冲突，已拒绝: {0} 已被 {1} 占用（当前声明者 {2}）",
+                    full, physical.ownerPlugin, ownerName);
+            return null;
+        }
+        DeclaredPage old = declaredPages.get(full);
+        if (old != null && !ownerName.equals(old.ownerPlugin)) {
+            log.warnT("log.web.declare-page-conflict",
+                    "扩展声明页路径冲突，已拒绝: {0} 已被 {1} 占用（当前声明者 {2}）",
+                    full, old.ownerPlugin, ownerName);
+            return null;
+        }
+        List<String> tags = (tag == null || tag.isEmpty())
+                ? Collections.<String>emptyList()
+                : Collections.singletonList(tag);
+        DeclaredPage dp = new DeclaredPage(ownerName, full, r, description, tags);
+        declaredPages.put(full, dp);
+        log.infoT("log.web.declare-page", "声明扩展页: {0} (owner={1}){2}", full, ownerName,
+                (description == null || description.isEmpty()) ? "" : " —— " + description);
+        return dp;
+    }
+
+    /**
+     * 列出全部扩展声明页，按 path 排序。
+     */
+    public List<DeclaredPage> listDeclaredPages() {
+        List<DeclaredPage> out = new ArrayList<>(declaredPages.values());
+        out.sort((a, b) -> a.path.compareTo(b.path));
+        return out;
+    }
+
+    /**
+     * 列出指定 owner 的扩展声明页，按 path 排序；ownerName 为 null/空返回空列表。
+     */
+    public List<DeclaredPage> listDeclaredPages(String ownerName) {
+        List<DeclaredPage> out = new ArrayList<>();
+        if (ownerName == null || ownerName.isEmpty()) return out;
+        for (DeclaredPage p : declaredPages.values()) {
+            if (ownerName.equals(p.ownerPlugin)) out.add(p);
+        }
+        out.sort((a, b) -> a.path.compareTo(b.path));
+        return out;
+    }
+
+    /**
+     * 按来源 tag 卸载扩展声明页，返回卸载数量。
+     */
+    public int unregisterDeclaredPagesByTag(String tag) {
+        if (tag == null || tag.isEmpty()) return 0;
+        int n = declaredPages.size();
+        declaredPages.entrySet().removeIf(e -> hasTag(e.getValue().tags, tag));
+        int removed = n - declaredPages.size();
+        if (removed > 0) {
+            log.infoT("log.web.declare-page-unregister-tag", "按 tag 卸载扩展声明页: tag={0} 共 {1} 个", tag, removed);
+        }
+        return removed;
     }
 
     // ===== 内部 =====
@@ -1452,6 +1638,34 @@ public class WebRegistry {
     }
 
     /**
+     * 扩展声明页（SPA 路由等非物理文件页面）：由插件/扩展自行申报“可打开”的页面地址，
+     * 仅用于 /soyshttp pages 等检索展示，不参与内容伺服/缓存/权限判定。
+     */
+    public static final class DeclaredPage {
+        public final String ownerPlugin;
+        /** 最终可打开的完整 URL 路径（规范化，如 /web/plugins/SOYSGiftLoft/gift-shop）。 */
+        public final String path;
+        /** 声明时的路由原文（如 /gift-shop）。 */
+        public final String route;
+        public final String description;
+        /** 来源标记（如 expansion:SOYSGiftLoft）：按 tag 卸载时使用。 */
+        public final List<String> tags;
+
+        DeclaredPage(String ownerPlugin, String path, String route, String description, List<String> tags) {
+            this.ownerPlugin = ownerPlugin;
+            this.path = path;
+            this.route = route;
+            this.description = description;
+            this.tags = tags == null ? Collections.<String>emptyList() : tags;
+        }
+
+        /** 种类标签（i18n）：声明页 */
+        public String kindLabel() {
+            return I18n.t("web.entry.kind-declared", "声明页");
+        }
+    }
+
+    /**
      * 登记项：保存来源与元数据，按需解析字节内容；redirectTo 非空时表示跳转。
      */
     public static class Entry {
@@ -1560,6 +1774,14 @@ public class WebRegistry {
             this.nicknames = (nicknames == null || nicknames.isEmpty()) ? null : new ArrayList<>(nicknames);
             this.permissions = (permissions == null || permissions.isEmpty()) ? null : new ArrayList<>(permissions);
             this.tags = (tags == null || tags.isEmpty()) ? new ArrayList<>() : new ArrayList<>(tags);
+        }
+
+        /**
+         * 是否为“内存直存内容”登记项（content 非空）：
+         * 内容本就驻留内存，且可在运行期被重新登记整体替换；服务端据此绕过 Web 内容缓存直接取字节。
+         */
+        public boolean hasInlineContent() {
+            return content != null;
         }
 
         public byte[] resolveBytes() {

@@ -199,6 +199,41 @@ public class WebPageImpl implements WebPageApi {
     }
 
     @Override
+    public WebRegistry.DeclaredPage declarePage(String route, String description) {
+        return declarePage(resolveOwner(), route, description, null);
+    }
+
+    @Override
+    public WebRegistry.DeclaredPage declarePage(Plugin owner, String route, String description) {
+        return declarePage(owner, route, description, null);
+    }
+
+    @Override
+    public WebRegistry.DeclaredPage declarePage(Plugin owner, String route, String description, String tag) {
+        try {
+            return webRegistry.declarePage(owner, route, description, tag);
+        } catch (Exception ex) {
+            throw ExceptionBus.fire(new WebPageException("E_DECLARE_PAGE", "exception.web.declare-page",
+                    "声明扩展页失败(route={0}): {1}", ex, route, ex.getMessage()));
+        }
+    }
+
+    @Override
+    public List<WebRegistry.DeclaredPage> listDeclaredPages() {
+        return webRegistry.listDeclaredPages();
+    }
+
+    @Override
+    public List<WebRegistry.DeclaredPage> listDeclaredPages(Plugin owner) {
+        return webRegistry.listDeclaredPages(owner == null ? null : owner.getName());
+    }
+
+    @Override
+    public int unregisterDeclaredPagesByTag(String tag) {
+        return webRegistry.unregisterDeclaredPagesByTag(tag);
+    }
+
+    @Override
     public void unregisterCors(String pluginName) {
         try {
             corsRegistry.unregisterPlugin(pluginName);

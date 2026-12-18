@@ -78,6 +78,35 @@ webRegistry.registerProxyPage(this, "/admin", bytes, "text/html", true,
         "Admin Panel", List.of("后台"), List.of("soyshttp.page.admin"));
 ```
 
+### 3.2.3 Extension-Declared Pages (DeclaredPage: SPA routes and other non-file pages)
+
+Openable pages of a Vue/SPA front end are not physical files under `dist`, so `registerDirectory` never registers them as `Entry`. Such pages are **declared by the plugin/extension itself** (a dedicated `WebRegistry.DeclaredPage` table; it does not enter `listEntries()`, takes no part in content serving, caching or permissions, and is not read by the ERP web management table):
+
+| Method | Description |
+| --- | --- |
+| `DeclaredPage declarePage(String route, String description)` | Minimal declaration: owner auto-detected from the call stack, no tag |
+| `DeclaredPage declarePage(Plugin owner, String route, String description)` | Explicit owner declaration (no tag) |
+| `DeclaredPage declarePage(Plugin owner, String route, String description, String tag)` | Explicit owner + source tag (for precise unload by tag) |
+| `List<DeclaredPage> listDeclaredPages()` / `listDeclaredPages(Plugin owner)` | List all / one owner's declared pages (sorted by path) |
+| `int unregisterDeclaredPagesByTag(String tag)` | Unload declared pages by tag, returns the count |
+
+Rules:
+
+- **Path normalization**: `route` gets a leading `/`; if it does not start with `/web/plugins/`, the `/web/plugins/<owner>` prefix is added (e.g. `declarePage(owner, "/gift-shop", "GiftLoft shop")` → `/web/plugins/SOYSGiftLoft/gift-shop`); if it already starts with `/web/plugins/`, it must belong to this owner's namespace (used as-is when valid, rejected otherwise); external URLs (`http(s)://`, `//`) are rejected.
+- **Conflicts**: the same owner re-declaring the same path is an idempotent overwrite; a path owned by another owner's declared page or physical entry is rejected (`null` + warn).
+- **Lifecycle**: `unregisterPlugin(pluginName)` and `unregisterByTag(tag)` clean up declared pages as well; `SoysExpansion` uses `registerDeclaredPages()` + `declarePage(route, description)` (owner and `expansion:<identifier>` tag added automatically, see Chapter 8, 8.5.1).
+- **Display**: `/soyshttp pages` with no args lists declared pages only (alias routes and homepage hint sections are kept at the end); `/soyshttp pages all` appends a "Declared pages" section after all registered items; each line shows `[declared page]`, owner and description.
+- **Note**: a declaration only makes the page *listed* as openable; actual access still depends on the front-end router and `setSpaFallback` (`SoysExpansion.spaFallback()` defaults to `true`, history-mode deep links fall back to `index.html`).
+
+```java
+// explicit owner
+api.getWebPage().declarePage(this, "/gift-shop", "GiftLoft shop (player-facing page)");
+// with tag (unload by tag)
+api.getWebPage().declarePage(this, "/gift-shop", "GiftLoft shop (player-facing page)", "expansion:SOYSGiftLoft");
+
+List<WebRegistry.DeclaredPage> pages = api.getWebPage().listDeclaredPages();
+```
+
 ## 3.3 pages.yml (Admin Configuration)
 
 `pages.yml` is assembled by `PagesConfig` and has three sections:

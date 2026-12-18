@@ -12,14 +12,15 @@ import java.util.Collections;
 import java.util.List;
 
 /**
- * /soyshttp pages [all] [页码] —— 查看已登记的网页（分页展示，默认每页 {@link StringListUtil#DEFAULT_PAGE_SIZE} 条）。
+ * /soyshttp pages [all] [页码] —— 查看页面清单（分页展示，默认每页 {@link StringListUtil#DEFAULT_PAGE_SIZE} 条）。
  *
  * <ul>
- *   <li>无参数 {@code /soyshttp pages}：仅展示<b>可打开界面</b>（.html 页 + 跳转入口），
- *       不罗列 .js / .css / .vue / 图片等纯静态资源，避免刷屏；
- *       （核心内置页 /login、/status、/news 在启动时已纳入注册通道，故与第三方插件登记项一同列出，非命令硬编码）</li>
- *   <li>带 {@code all}（亦可 {@code resources} / {@code *}）：展示<b>全部登记项</b>（页 + 资源 + 跳转）。</li>
- *   <li>带页码：翻页查看后续项；登记项存在 description 时自动追加 “ —— ”+description，昵称以 (昵称: ...) 标注。</li>
+ *   <li>无参数 {@code /soyshttp pages}：仅展示各扩展声明的页面（{@link WebRegistry.DeclaredPage}，
+ *       如 SPA 路由等非物理文件的可打开页面），不列物理登记项；末尾仍展示别名路由与首页提示分区。</li>
+ *   <li>带 {@code all}（亦可 {@code resources} / {@code *}）：展示<b>全部登记项</b>（页 + 资源 + 跳转），
+ *       并在列表后追加“扩展声明页”分区。</li>
+ *   <li>带页码：翻页查看默认视图/全部视图的后续项；登记项存在 description 时自动追加 “ —— ”+description，
+ *       昵称以 (昵称: ...) 标注。</li>
  * </ul>
  */
 public class PagesSubCommand extends SubCommand {
@@ -48,15 +49,15 @@ public class PagesSubCommand extends SubCommand {
     @Override
     public String usage() {
         return I18n.t("command.pages.usage",
-                "/soyshttp pages [all] [页码] —— 查看已登记界面（默认仅 UI 页；all 含全部资源/脚本）");
+                "/soyshttp pages [all] [页码] —— 查看扩展声明页（无参仅列声明页；all 含全部登记项+声明页）");
     }
 
     @Override
     public String detail() {
         return I18n.t("command.pages.detail",
-                "/soyshttp pages [all] [页码] —— 查看已登记的网页（分页展示）。\n"
-                        + "  无参数       仅列出可打开界面（.html 页 + 跳转入口），隐藏 .js/.css/.vue/图片等纯资源。\n"
-                        + "  all          列出全部登记项（含资源/脚本），并标注种类 [页]/[资源]/[跳转→目标]。\n"
+                "/soyshttp pages [all] [页码] —— 查看页面清单（分页展示）。\n"
+                        + "  无参数       仅列出各扩展声明的页面（SPA 路由等非物理文件的可打开页面），隐藏 .js/.css/.vue/图片等纯资源。\n"
+                        + "  all          列出全部登记项（含资源/脚本），并标注种类 [页]/[资源]/[跳转→目标]，末尾追加“扩展声明页”分区。\n"
                         + "  页码         翻页查看（每页 10 条，如 /soyshttp pages 2）。\n"
                         + "登记项含说明时自动追加 “ —— ”+说明；昵称路由以 (昵称: ...) 标注。\n"
                         + "别名：resources、* 与 all 等价。\n"
@@ -85,41 +86,82 @@ public class PagesSubCommand extends SubCommand {
             }
         }
 
-        List<String> content = new ArrayList<>();
-        for (WebRegistry.Entry e : reg.listEntries()) {
-            if (!all && !e.isNavigable()) continue;
-            String owner = e.ownerPlugin == null ? "?" : e.ownerPlugin;
-            String line = "  §e" + e.path + " §7(owner=" + owner + ") [" + e.kindLabel() + "]";
-            if (e.description != null && !e.description.isEmpty()) {
-                line += " §7—— " + e.description;
+        if (all) {
+            List<String> content = new ArrayList<>();
+            for (WebRegistry.Entry e : reg.listEntries()) {
+                String owner = e.ownerPlugin == null ? "?" : e.ownerPlugin;
+                String line = "  §e" + e.path + " §7(owner=" + owner + ") [" + e.kindLabel() + "]";
+                if (e.description != null && !e.description.isEmpty()) {
+                    line += " §7—— " + e.description;
+                }
+                if (e.nicknames != null && !e.nicknames.isEmpty()) {
+                    line += " §7(昵称: " + String.join(" / ", e.nicknames) + ")";
+                }
+                content.add(line);
             }
-            if (e.nicknames != null && !e.nicknames.isEmpty()) {
-                line += " §7(昵称: " + String.join(" / ", e.nicknames) + ")";
+            if (content.isEmpty()) {
+                sender.sendMessage(I18n.t("command.pages.empty-thirdparty", "  §7（无第三方插件登记的网页）"));
+            } else {
+                printPaged(sender, content, true, page);
             }
-            content.add(line);
-
+            printDeclaredSection(sender, reg);
+        } else {
+            List<String> content = new ArrayList<>();
+            for (WebRegistry.DeclaredPage d : reg.listDeclaredPages()) {
+                content.add(formatDeclaredLine(d));
+            }
+            if (content.isEmpty()) {
+                sender.sendMessage(I18n.t("command.pages.empty-declared", "  §7（暂无扩展声明的页面）"));
+            } else {
+                printPaged(sender, content, false, page);
+            }
         }
-        if (content.isEmpty()) {
-            sender.sendMessage(I18n.t("command.pages.empty-thirdparty", "  §7（无第三方插件登记的网页）"));
-            return;
-        }
+        printAliases(sender, reg);
+        printHome(sender, reg);
+    }
 
-
+    /**
+     * 分页输出主列表（页眉/内容/页尾统一由 {@link StringListUtil#page} 生成）。
+     */
+    private void printPaged(CommandSender sender, List<String> content, boolean all, int page) {
         int size = PAGE_SIZE;
         int totalItems = content.size();
         int totalPages = Math.max(1, (totalItems + size - 1) / size);
         int cur = Math.max(1, Math.min(page, totalPages));
 
         String header = I18n.t(all ? HEADER_ALL_KEY : HEADER_KEY,
-                all ? "§a全部已登记项（含页/资源/跳转）:" : "§a可打开界面（.html 页 + 跳转，内置 + 第三方）:");
+                all ? "§a全部已登记项（含页/资源/跳转）:"
+                        : "§a扩展声明页（各扩展自行申报的可打开页面）:");
         String footer = I18n.t(FOOTER_KEY,
                 "  §7· 第 {0}/{1} 页 · 共 {2} 条 · /soyshttp pages {3}页码 翻页 ·",
                 cur, totalPages, totalItems, all ? "all " : "");
         for (String line : StringListUtil.page(header, content, footer, cur, size).lines) {
             sender.sendMessage(line);
         }
-        printAliases(sender, reg);
-        printHome(sender, reg);
+    }
+
+    /**
+     * 声明页展示行：路径 / owner / [声明页] / 说明。
+     */
+    private String formatDeclaredLine(WebRegistry.DeclaredPage d) {
+        String owner = d.ownerPlugin == null ? "?" : d.ownerPlugin;
+        String line = "  §e" + d.path + " §7(owner=" + owner + ") [" + d.kindLabel() + "]";
+        if (d.description != null && !d.description.isEmpty()) {
+            line += " §7—— " + d.description;
+        }
+        return line;
+    }
+
+    /**
+     * pages all 追加分区：扩展声明页（各扩展自行申报的可打开页面，非物理文件）。
+     */
+    private void printDeclaredSection(CommandSender sender, WebRegistry reg) {
+        List<WebRegistry.DeclaredPage> declared = reg.listDeclaredPages();
+        if (declared == null || declared.isEmpty()) return;
+        sender.sendMessage(I18n.t("command.pages.declared-section-title", "§a扩展声明页（各扩展自行申报的可打开页面）:"));
+        for (WebRegistry.DeclaredPage d : declared) {
+            sender.sendMessage(formatDeclaredLine(d));
+        }
     }
 
     /**

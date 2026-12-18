@@ -53,9 +53,10 @@ import java.util.concurrent.ConcurrentHashMap;
  * </pre>
  *
  * <p><b>模板方法结构</b>：{@link #register()} / {@link #unregister()} 为 final 骨架，依次调用
- * 可覆写的单类注册钩子——{@link #registerControllers()}（端点）、{@link #registerPages()}（页面目录）、
+ * 可覆写的单类注册钩子——{@link #registerControllers()}（端点）、{@link #registerPages()}（页面目录 + 扩展声明页）、
  * {@link #registerCors()}（CORS）与对应的注销钩子。需要单独定制某一种注册/注销时，
- * 覆写对应钩子即可（骨架会自动按序调用并做失败回滚），不影响其它类型。</p>
+ * 覆写对应钩子即可（骨架会自动按序调用并做失败回滚），不影响其它类型；非物理文件的 SPA 路由等可打开页面
+ * 用 {@link #registerDeclaredPages()} + {@link #declarePage(String, String)} 声明（见第 8 章 8.5.1）。</p>
  *
  * <p><b>注册自动处理项</b>：① 端点注解扫描（方法级映射/权限/限流等照常生效）；
  * ② owner 自动识别（经 {@code Platform#getProvidingPlugin(Class)}；1.6.x 由版本适配器兼容实现）；
@@ -536,7 +537,8 @@ public abstract class SoysExpansion {
      * 磁盘目录不存在时回退登记 jar 内同名资源目录（classpath）。两种来源均自动补
      * /web/plugins/&lt;插件名&gt; 前缀。</p>
      *
-     * <p>覆写示例：改为逐页 {@code registerPage(...)} 手动登记（此时应同步维护本类页面状态或一并覆写注销钩子）。</p>
+     * <p>覆写示例：改为逐页 {@code registerPage(...)} 手动登记（此时应同步维护本类页面状态或一并覆写注销钩子）。
+     * 无论 {@code resourceRoot()} 是否为空，末尾都会调用 {@link #registerDeclaredPages()} 登记扩展声明页。</p>
      *
      * @return true=无异常完成（含未声明资源目录的空操作）；false=失败（骨架将回滚已注册部分）
      */
@@ -547,10 +549,12 @@ public abstract class SoysExpansion {
             return false;
         }
         String root = resourceRoot();
-        if (root == null || root.trim().isEmpty()) {
-            return true; // 未声明页面资源 → 空操作视为成功
-        }
         try {
+            if (root == null || root.trim().isEmpty()) {
+                // 未声明页面资源目录：仍允许扩展独立声明非物理页面（SPA 路由等）
+                registerDeclaredPages();
+                return true;
+            }
             Set<WebRegistry.Entry> reg = new HashSet<>();
             String t = tag;
             Set<WebRegistry.Entry> es;
@@ -576,11 +580,47 @@ public abstract class SoysExpansion {
             // SPA 回退声明（history 模式）：无扩展名未命中回退根下 index.html（两层 404 语义）。
             // 仅在启用了页面托管时声明；开关可经 spaFallback() 覆写（契约 spaFallback/pageBase 同步注入）。
             a.getWebPage().setSpaFallback(o.getName(), spaFallback());
+            // 扩展声明页（SPA 路由等非物理页面）：在目录托管与 SPA 回退声明之后登记
+            registerDeclaredPages();
             return true;
         } catch (Exception ex) {
             log.warnT("log.expansion.pages-register-fail", "SoysExpansion 页面托管失败: {0}: {1}", getIdentifier(), ex.getMessage());
             return false;
         }
+    }
+
+    /**
+     * 扩展声明页登记钩子（SPA 路由等非物理文件页面）：默认空操作。
+     *
+     * <p>由 {@link #registerPages()} 在本扩展页面资源托管与 SPA 回退声明之后调用
+     * （即使未声明 {@link #resourceRoot()} 也会调用）。覆写时使用
+     * {@link #declarePage(String, String)} 声明页面；框架自动带 owner 与
+     * {@code expansion:<identifier>} tag，{@link #unregisterPages()} 经
+     * {@link WebPageApi#unregisterByTag(String)} 统一卸载，子类无需写注销逻辑。</p>
+     *
+     * <p>声明页仅用于 {@code /soyshttp pages} 检索展示，不参与内容伺服/缓存/权限判定；
+     * 路由能否真正打开仍取决于前端自身路由与 {@link #spaFallback()}（history 模式回退）。</p>
+     */
+    protected void registerDeclaredPages() {
+    }
+
+    /**
+     * 声明一个扩展页面（SPA 路由等由前端路由承接、不是物理文件的页面）。
+     * 建议在 {@link #registerDeclaredPages()} 内调用；owner 取 {@link #getOwner()}，
+     * tag 取本扩展的 {@code expansion:<identifier>}。
+     *
+     * @param route       路由路径（如 {@code /gift-shop}；自动补 /web/plugins/&lt;owner&gt; 前缀；
+     *                    已带本 owner 的 /web/plugins/ 前缀则原样使用）
+     * @param description 页面说明（可为 null）
+     * @return 登记成功的 {@link WebRegistry.DeclaredPage}；参数非法/路径被其它 owner 占用返回 null
+     */
+    protected final WebRegistry.DeclaredPage declarePage(String route, String description) {
+        SoysHttpOverMcApi a = api;
+        Plugin o = owner;
+        if (a == null || o == null) {
+            return null;
+        }
+        return a.getWebPage().declarePage(o, route, description, tag);
     }
 
     /**
