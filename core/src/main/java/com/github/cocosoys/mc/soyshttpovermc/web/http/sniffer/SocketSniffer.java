@@ -15,6 +15,7 @@ import com.github.cocosoys.mc.soyshttpovermc.web.proto.FrameProto;
 import com.github.cocosoys.mc.soyshttpovermc.web.upstream.UpgradeContext;
 import com.github.cocosoys.mc.soyshttpovermc.web.upstream.UpgradeTunnel;
 import com.github.cocosoys.mc.soyshttpovermc.web.upstream.UpstreamRegistry;
+import com.github.cocosoys.mc.soyshttpovermc.web.upstream.WsTunnel;
 import com.github.cocosoys.mc.soyshttpovermc.web.upstream.WssRelayTunnel;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
@@ -30,10 +31,13 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
@@ -90,6 +94,17 @@ public class SocketSniffer {
      */
     private static final int COMPRESS_THRESHOLD = 512;
     /**
+     * 判定为 HTTP/TLS 后需要从子 pipeline 摘除的 MC 协议 handler（与 AbstractNettyHttpSniffer 对齐）。
+     * 保留 packet_handler，使连接关闭时仍能完成 MC 侧清理。
+     */
+    private static final String[] MC_HANDLER_NAMES = {
+            "timeout", "legacy_query", "splitter", "decoder", "prepender", "encoder"
+    };
+    /** 首次摘除 MC handler 时打一次 INFO 清单，后续连接降为 DEBUG。 */
+    private final AtomicBoolean mcHandlersLogged = new AtomicBoolean(false);
+    /** 已判定为 HTTP/TLS 的子连接（含 WebSocket 长连接），卸载时只关闭这些连接，绝不影响正常 MC 玩家连接。 */
+    private final Set<Channel> activeHttpChannels = ConcurrentHashMap.newKeySet();
+    /**
      * keep-alive 空闲超时（秒）：超过未收到下一个请求则关闭连接，避免长连接泄漏。
      * 可经 config 的 {@code sniffer.keep-alive-idle-seconds} 调整；适当延长可减少连接断开重建，
      * 从而减少自签证书场景下浏览器（Chrome）因新建连接重校验证书而拒绝（certificate_unknown）的触发点。
@@ -127,13 +142,9 @@ public class SocketSniffer {
      */
     private volatile UpstreamRegistry upstreamRegistry;
     /**
-     * keep-alive 空闲关闭调度（单线程，守护）。
+     * keep-alive 空闲关闭调度（单线程，守护；实例级，随插件卸载一起关闭，避免静态线程持有 PluginClassLoader）。
      */
-    private static final ScheduledExecutorService idleExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
-        Thread t = new Thread(r, "HTTP-Over-MC-KeepAlive-Idle");
-        t.setDaemon(true);
-        return t;
-    });
+    private final ScheduledExecutorService idleExecutor;
     private final java.util.List<Channel> installedParents = new java.util.ArrayList<>();
 
     public SocketSniffer(JavaPlugin plugin, HttpRequestHandler handler, BooleanSupplier ready,
@@ -163,6 +174,11 @@ public class SocketSniffer {
                     return t;
                 },
                 new ThreadPoolExecutor.AbortPolicy()); // 拒绝：提交处捕获并直接 503
+        this.idleExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "HTTP-Over-MC-KeepAlive-Idle");
+            t.setDaemon(true);
+            return t;
+        });
         log.infoT("log.sniffer.pool", "嗅探器线程池: concurrency={0} queue={1}", this.httpConcurrency, queue);
         this.stats = stats;
         this.gateway = gateway;
@@ -252,7 +268,59 @@ public class SocketSniffer {
             }
         }
         installedParents.clear();
+        // 关闭已判定为 HTTP/TLS 的连接（仅这些连接，不能动正常 MC 玩家连接）
+        for (Channel ch : new ArrayList<Channel>(activeHttpChannels)) {
+            try {
+                ch.close().awaitUninterruptibly(1000);
+            } catch (Throwable ignored) {
+            }
+        }
+        activeHttpChannels.clear();
         executor.shutdownNow();
+        awaitExecutorTermination(executor, 2000);
+        idleExecutor.shutdownNow();
+        awaitExecutorTermination(idleExecutor, 1000);
+    }
+
+    /** 有界等待线程池终止，确保 onDisable() 返回后不再有插件线程回调插件类。 */
+    private static void awaitExecutorTermination(ExecutorService ex, long timeoutMs) {
+        try {
+            if (!ex.awaitTermination(timeoutMs, TimeUnit.MILLISECONDS)) {
+                ex.shutdownNow();
+                ex.awaitTermination(1000, TimeUnit.MILLISECONDS);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            ex.shutdownNow();
+        }
+    }
+
+    /** 判定为 HTTP/TLS 后摘除 MC 协议 handler（按名容错；必须在 eventLoop 上调用）。 */
+    private void removeMcHandlers(ChannelHandlerContext ctx) {
+        List<String> removed = new ArrayList<String>();
+        try {
+            ChannelPipeline p = ctx.pipeline();
+            for (String name : MC_HANDLER_NAMES) {
+                try {
+                    if (p.get(name) != null) {
+                        p.remove(name);
+                        removed.add(name);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        if (!removed.isEmpty()) {
+            String list = String.join(", ", removed);
+            if (mcHandlersLogged.compareAndSet(false, true)) {
+                log.infoT("log.sniffer.mc-handlers-removed",
+                        "判定为 HTTP/TLS，已摘除 MC pipeline handlers: {0}", list);
+            } else {
+                log.debugT("log.sniffer.mc-handlers-removed",
+                        "判定为 HTTP/TLS，已摘除 MC pipeline handlers: {0}", list);
+            }
+        }
     }
 
     // ===== 父 Channel 处理器：为每一个新子连接注入 HttpSnifferHandler =====
@@ -292,6 +360,10 @@ public class SocketSniffer {
          * keep-alive 空闲关闭任务（有则连接处于 keep-alive 等待下一请求状态）。
          */
         private ScheduledFuture<?> idleFuture;
+        /**
+         * WebSocket 隧道（选定上游前缀后非空；握手期客户端提前断开时需通知隧道关闭上游）。
+         */
+        private volatile WsTunnel wsTunnel;
 
         @Override
         public void handlerAdded(ChannelHandlerContext ctx) {
@@ -302,7 +374,22 @@ public class SocketSniffer {
         public void channelInactive(ChannelHandlerContext ctx) {
             cancelIdle();
             releaseBuffer();
+            activeHttpChannels.remove(ctx.channel());
+            WsTunnel tunnel = wsTunnel;
+            if (tunnel != null) {
+                // 握手阶段（relay 尚未安装）客户端断开：通知隧道关闭上游
+                tunnel.onClientInactive();
+            }
             ctx.fireChannelInactive();
+        }
+
+        @Override
+        public void channelWritabilityChanged(ChannelHandlerContext ctx) {
+            WsTunnel tunnel = wsTunnel;
+            if (tunnel != null) {
+                tunnel.onClientWritabilityChanged(ctx.channel().isWritable());
+            }
+            ctx.fireChannelWritabilityChanged();
         }
 
         @Override
@@ -345,6 +432,8 @@ public class SocketSniffer {
                 switch (c) {
                     case HTTP_TLS:
                         state = SnifferChannelState.HTTP_TLS;
+                        activeHttpChannels.add(ctx.channel());
+                        removeMcHandlers(ctx);
                         upgradeToTls(ctx);
                         return;
                     case MC:
@@ -352,6 +441,8 @@ public class SocketSniffer {
                         return;
                     case HTTP_PLAIN:
                         state = SnifferChannelState.HTTP_PLAIN;
+                        activeHttpChannels.add(ctx.channel());
+                        removeMcHandlers(ctx);
                         break;
                     default:
                         if (buffer.readableBytes() > 64 * 1024) {
@@ -369,14 +460,17 @@ public class SocketSniffer {
                     }
                     return; // 等待更多数据
                 }
+                // 已提取完整请求：显式取消 keep-alive 空闲任务，避免处理/WS 接管期间被旧定时任务误关
+                cancelIdle();
                 // 已提取完整请求，buffer 不再需要
                 releaseBuffer();
                 httpHandled = true;
                 // keep-alive：暂停读取，待响应写完再恢复（避免并发解析同一条连接的下一条请求）
                 ctx.channel().config().setAutoRead(false);
                 final boolean tls = state.isTls();
+                final HttpSnifferHandler self = this;
                 try {
-                    executor.submit(() -> handleHttp(ctx, parsed, tls));
+                    executor.submit(() -> handleHttp(ctx, self, parsed, tls));
                 } catch (java.util.concurrent.RejectedExecutionException e) {
                     // 秒杀防护：线程池与队列已满（并发上限 sniffer.http-concurrency）→ 不再接收，
                     // 立即 503 快速失败，直到有空位（避免任务无限堆积打爆内存）
@@ -496,7 +590,7 @@ public class SocketSniffer {
     }
 
     // ===== HTTP 处理（在线程池中执行，不阻塞 Netty IO 线程）=====
-    private void handleHttp(ChannelHandlerContext ctx, RequestParsed p, boolean tls) {
+    private void handleHttp(ChannelHandlerContext ctx, HttpSnifferHandler self, RequestParsed p, boolean tls) {
         long t0 = System.nanoTime();
         int code = 200;
         final String ip = clientIp(ctx, p.headers);
@@ -536,9 +630,18 @@ public class SocketSniffer {
             if (upstreams != null && UpgradeTunnel.isWebSocketUpgrade(p.headers)) {
                 UpstreamRegistry.Route route = upstreams.match(p.path);
                 if (route != null && route.getTarget().isWebsocket()) {
+                    if (!ctx.channel().isActive()) {
+                        return;
+                    }
                     UpgradeContext uc = new UpgradeContext(ctx, tls, p.method, p.path, ip,
                             p.headers, route.getTarget(), route.getPrefix());
-                    new WssRelayTunnel().start(uc);
+                    WsTunnel tunnel = new WssRelayTunnel().startTunnel(uc);
+                    self.wsTunnel = tunnel;
+                    if (!ctx.channel().isActive()) {
+                        // 提交任务到 start 之间客户端已断开：channelInactive 可能错过 wsTunnel 赋值
+                        tunnel.onClientInactive();
+                    }
+                    code = 101;
                     return;
                 }
             }
@@ -653,6 +756,7 @@ public class SocketSniffer {
             h.state = prev.isTls() ? SnifferChannelState.HTTP_TLS : SnifferChannelState.HTTP_PLAIN;
             h.httpHandled = false;
             h.releaseBuffer();
+            h.cancelIdle();
             h.idleFuture = idleExecutor.schedule(() -> {
                 // 仅在仍无新请求到达（httpHandled 仍 false）时关闭
                 if (!h.httpHandled && ctx.channel().isActive()) {

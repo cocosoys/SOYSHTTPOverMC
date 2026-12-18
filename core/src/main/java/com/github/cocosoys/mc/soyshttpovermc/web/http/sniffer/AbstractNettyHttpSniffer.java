@@ -27,13 +27,16 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
@@ -110,6 +113,10 @@ public abstract class AbstractNettyHttpSniffer {
     private final ThreadPoolExecutor executor;
     private final ScheduledExecutorService idleExecutor;
     private final List<Object> installedParents = new ArrayList<>();
+    /** 已判定为 HTTP/TLS 的客户端 channel（reflection Object）；卸载时只关闭这些连接，不动正常 MC 连接。 */
+    private final Set<Object> activeHttpChannels =
+            java.util.Collections.newSetFromMap(new ConcurrentHashMap<Object, Boolean>());
+    private final AtomicBoolean mcHandlersLogged = new AtomicBoolean(false);
 
     /**
      * 每连接嗅探状态（由 JDK Proxy 的 InvocationHandler 持有）。
@@ -197,8 +204,34 @@ public abstract class AbstractNettyHttpSniffer {
             }
         }
         installedParents.clear();
+        // 关闭已判定为 HTTP/TLS 的客户端 channel（仅这些连接，不动正常 MC 连接）
+        for (Object ch : new ArrayList<Object>(activeHttpChannels)) {
+            try {
+                Object future = findMethod(ch.getClass(), "close").invoke(ch);
+                try {
+                    findMethod(future.getClass(), "awaitUninterruptibly", long.class).invoke(future, 1000L);
+                } catch (Throwable ignored) {
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        activeHttpChannels.clear();
         executor.shutdownNow();
         idleExecutor.shutdownNow();
+        awaitExecutorTermination(executor, 2000);
+        awaitExecutorTermination(idleExecutor, 1000);
+    }
+
+    private static void awaitExecutorTermination(java.util.concurrent.ExecutorService ex, long timeoutMs) {
+        try {
+            if (!ex.awaitTermination(timeoutMs, TimeUnit.MILLISECONDS)) {
+                ex.shutdownNow();
+                ex.awaitTermination(1000, TimeUnit.MILLISECONDS);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            ex.shutdownNow();
+        }
     }
 
     // ===== 定位父 ServerChannel =====
@@ -358,6 +391,10 @@ public abstract class AbstractNettyHttpSniffer {
                 } else if ("channelInactive".equals(name)) {
                     cancelIdle();
                     st.buf = null;
+                    try {
+                        activeHttpChannels.remove(channel(args[0]));
+                    } catch (Throwable ignored) {
+                    }
                     WsTunnel tunnel = st.wsTunnel;
                     if (tunnel != null) {
                         // 握手阶段（relay 尚未安装）客户端就断开：通知隧道关闭上游
@@ -437,6 +474,7 @@ public abstract class AbstractNettyHttpSniffer {
                 switch (c) {
                     case MODE_HTTP_TLS:
                         st.mode = MODE_HTTP_TLS;
+                        activeHttpChannels.add(channel(ctx));
                         removeMcHandlers(ctx);
                         upgradeToTls(ctx);
                         return;
@@ -445,6 +483,7 @@ public abstract class AbstractNettyHttpSniffer {
                         return;
                     case MODE_HTTP_PLAIN:
                         st.mode = MODE_HTTP_PLAIN;
+                        activeHttpChannels.add(channel(ctx));
                         removeMcHandlers(ctx);
                         break;
                     default:
@@ -485,6 +524,7 @@ public abstract class AbstractNettyHttpSniffer {
          * 必须在判定 HTTP 的同一 eventLoop 回调内调用（此时 pipeline 变更无并发）。
          */
         private void removeMcHandlers(Object ctx) {
+            List<String> removed = new ArrayList<String>();
             try {
                 Object pipe = channelPipeline(ctx);
                 for (String h : MC_HANDLER_NAMES) {
@@ -492,11 +532,22 @@ public abstract class AbstractNettyHttpSniffer {
                         Object existing = findMethod(pipe.getClass(), "get", String.class).invoke(pipe, h);
                         if (existing != null) {
                             findMethod(pipe.getClass(), "remove", String.class).invoke(pipe, h);
+                            removed.add(h);
                         }
                     } catch (Throwable ignored) {
                     }
                 }
             } catch (Throwable ignored) {
+            }
+            if (!removed.isEmpty()) {
+                String list = String.join(", ", removed);
+                if (mcHandlersLogged.compareAndSet(false, true)) {
+                    log.infoT("log.sniffer.mc-handlers-removed",
+                            "判定为 HTTP/TLS，已摘除 MC pipeline handlers: {0}", list);
+                } else {
+                    log.debugT("log.sniffer.mc-handlers-removed",
+                            "判定为 HTTP/TLS，已摘除 MC pipeline handlers: {0}", list);
+                }
             }
         }
 

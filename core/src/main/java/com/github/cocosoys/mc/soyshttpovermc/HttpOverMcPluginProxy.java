@@ -101,6 +101,11 @@ public class HttpOverMcPluginProxy {
      * Swagger 自文档访问守卫（/swagger 命名空间：开关 / 登录 / OP 三态；reload 时经 rebuildGateway 同步开关）。
      */
     private volatile SwaggerGuardInterceptor swaggerGuard;
+    /**
+     * 实际安装成功的版本兼容嗅探器安装器（onDisable 时必须调用其 uninstall(handle)，
+     * 否则 adapter 嗅探器的线程/替换后的 ServerSocket 会继续存活并持有 PluginClassLoader）。
+     */
+    private volatile HttpSnifferInstaller activeSnifferInstaller;
 
     public HttpOverMcPluginProxy(HttpOverMcPlugin plugin) {
         this.plugin = plugin;
@@ -292,8 +297,22 @@ public class HttpOverMcPluginProxy {
         plugin.setLoginProvider(null);
         // 清空自定义网络传输全局注册表（避免旧实例 / 附属插件卸载后传输器泄漏）
         com.github.cocosoys.mc.soyshttpovermc.web.NetworkTransports.clear();
+        // 先卸载 adapter 嗅探器（v1_6x / v1_7x / v1_16x ...）：停止 accept/HTTP 线程并恢复被替换的监听 ServerSocket
+        HttpSnifferInstaller installer = activeSnifferInstaller;
+        activeSnifferInstaller = null;
+        if (installer != null) {
+            Object handle = plugin.getSnifferHandle();
+            try {
+                installer.uninstall(handle);
+            } catch (Throwable t) {
+                log.warnT("log.sniffer.adapter-uninstall-fail",
+                        "卸载版本兼容嗅探器({0})失败: {1}", installer.id(), describeError(t), t);
+            }
+            plugin.setSnifferHandle(null);
+        }
         if (plugin.getSniffer() != null) {
             plugin.getSniffer().uninstall();
+            plugin.setSniffer(null);
         }
         // 关停 WebSocket 隧道共享上游 eventLoop（daemon 线程，弃用后再次使用会按需重建）
         try {
@@ -873,6 +892,8 @@ public class HttpOverMcPluginProxy {
                 Object handle = installer.install(deps);
                 if (handle != null) {
                     plugin.setSnifferHandle(handle);
+                    activeSnifferInstaller = installer;
+                    log.infoT("log.sniffer.selected", "当前生效的嗅探器实现: {0}", "adapter/" + installer.id());
                     log.infoT("log.sniffer.adapter-installed", "已安装版本兼容嗅探器: {0}", installer.id());
                     log.infoT("log.upstream.ws-scope-extended",
                             "版本兼容嗅探器({0}) 已启用上游 HTTP/WebSocket 转播（前缀匹配 {1}）",
@@ -881,9 +902,9 @@ public class HttpOverMcPluginProxy {
                 }
                 log.warnT("log.sniffer.adapter-install-empty",
                         "版本兼容嗅探器({0})安装返回空句柄，回退内置嗅探器", installer.id());
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 log.warnT("log.sniffer.adapter-install-fail",
-                        "版本兼容嗅探器({0})安装失败，回退内置嗅探器: {1}", installer.id(), String.valueOf(e));
+                        "版本兼容嗅探器({0})安装失败，回退内置嗅探器: {1}", installer.id(), describeError(e), e);
             }
         }
 
@@ -897,7 +918,25 @@ public class HttpOverMcPluginProxy {
             builtinSniffer.setUpstreamRegistry(plugin.getWebRegistry().upstreamRegistry());
         }
         plugin.setSniffer(builtinSniffer);
+        log.infoT("log.sniffer.selected", "当前生效的嗅探器实现: {0}", "builtin SocketSniffer（core netty，无 adapter）");
         plugin.getSniffer().install();
+    }
+
+    /** 打印异常类型/消息及最内层根因，避免泛化日志掩盖 UnsupportedClassVersionError 等真实原因。 */
+    private static String describeError(Throwable t) {
+        if (t == null) {
+            return "unknown";
+        }
+        Throwable root = t;
+        while (root.getCause() != null && root.getCause() != root) {
+            root = root.getCause();
+        }
+        String msg = root.getMessage();
+        String rootDesc = root.getClass().getName() + (msg == null || msg.isEmpty() ? "" : ": " + msg);
+        if (root == t) {
+            return rootDesc;
+        }
+        return t.getClass().getName() + " (root cause: " + rootDesc + ")";
     }
 
     /**

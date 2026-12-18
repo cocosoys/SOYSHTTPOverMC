@@ -35,7 +35,14 @@ public final class WssRelayTunnel implements UpgradeTunnel {
 
     @Override
     public void start(UpgradeContext ctx) {
-        WsTunnel.start(ctx.getMeta(), new CoreClientBridge(ctx));
+        startTunnel(ctx);
+    }
+
+    /**
+     * 发起隧道并返回 {@link WsTunnel} 句柄（供调用方在握手期持有引用，客户端提前断开时通知隧道）。
+     */
+    public WsTunnel startTunnel(UpgradeContext ctx) {
+        return WsTunnel.start(ctx.getMeta(), new CoreClientBridge(ctx));
     }
 
     // ================================================================
@@ -166,11 +173,14 @@ public final class WssRelayTunnel implements UpgradeTunnel {
         @Override
         public void channelInactive(ChannelHandlerContext ctx) {
             tunnel.onClientInactive();
+            // 保留的 MC packet_handler 依赖 channelInactive 完成连接清理，必须继续透传
+            ctx.fireChannelInactive();
         }
 
         @Override
         public void channelWritabilityChanged(ChannelHandlerContext ctx) {
             tunnel.onClientWritabilityChanged(ctx.channel().isWritable());
+            ctx.fireChannelWritabilityChanged();
         }
 
         @Override

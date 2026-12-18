@@ -14,9 +14,9 @@
         3. SocketSnifferAdapter 版本桥（1.16.x 使用 io.netty（非 relocate），
            NMS 包为 v1_16_R3，ServerConnection 经 getServerConnection() 方法定位）。
 
-      编译基线：Java 11（用户指定；1.16.5 服务端可运行于 Java 8/11，本模块用 Java 11
-        编译以解锁更高字节码特性，运行期向下兼容 Java 8 服务端需注意不使用 Java 9+ API）。
-        通过 maven-toolchains-plugin 强制使用 toolchains.xml 中注册的 JDK 11。
+      编译基线：Java 8（与 core 及默认构建 JDK 一致；1.16.5 测试服常以 JDK 8 启动，
+        若用 Java 11 编译会产生主版本 55 的 adapter 类，JDK 8 下 ServiceLoader 触发
+        UnsupportedClassVersionError 而静默回退内置 SocketSniffer，导致 R2/WS 适配能力全部失效）。
 
       打包产物：本模块 shade 出【完整 fat jar】（adapter-common + soyshttpovermc-common +
         soyshttpovermc-core + 本模块实现 + META-INF/services 合并 + 本模块 plugin.yml 覆盖），
@@ -35,11 +35,10 @@
     <artifactId>soyshttpovermc-adapter-v1_16x</artifactId>
     <packaging>jar</packaging>
     <name>SOYSHTTPOverMC Adapter v1.16.x</name>
-    <description>1.16.x 版本兼容模块（目标 1.16.5）：Platform 覆盖 + 激活器 + SocketSniffer 版本桥；Java 11 编译；api-version 1.13</description>
+    <description>1.16.x 版本兼容模块（目标 1.16.5）：Platform 覆盖 + 激活器 + SocketSniffer 版本桥；Java 8 编译；api-version 1.13</description>
 
     <properties>
-        <!-- 覆盖父工程默认 Java 8 → 本模块强制 Java 11 -->
-        <java.version>11</java.version>
+        <!-- 使用父工程默认编译基线 Java 8（不得覆盖为 11，否则 JDK 8 服务端加载 adapter 失败） -->
         <adapter.api.version>1.16.5-R0.1-SNAPSHOT</adapter.api.version>
         <!-- plugin.yml 中注入的 api-version（经 resource filtering 替换） -->
         <plugin.api.version>1.13</plugin.api.version>
@@ -122,34 +121,6 @@
             </resource>
         </resources>
         <plugins>
-            <!-- 强制 Java 11 编译（覆盖父工程默认 1.8） -->
-            <plugin>
-                <groupId>org.apache.maven.plugins</groupId>
-                <artifactId>maven-compiler-plugin</artifactId>
-                <configuration>
-                    <source>${java.version}</source>
-                    <target>${java.version}</target>
-                </configuration>
-            </plugin>
-            <!-- 通过 toolchains 锁定 JDK 11（toolchains.xml 已注册 D:\WorkTools\JDK\11） -->
-            <plugin>
-                <groupId>org.apache.maven.plugins</groupId>
-                <artifactId>maven-toolchains-plugin</artifactId>
-                <executions>
-                    <execution>
-                        <goals>
-                            <goal>toolchain</goal>
-                        </goals>
-                    </execution>
-                </executions>
-                <configuration>
-                    <toolchains>
-                        <jdk>
-                            <version>11</version>
-                        </jdk>
-                    </toolchains>
-                </configuration>
-            </plugin>
             <!--
               版本完整 fat jar：把 adapter-common + soyshttpovermc-common + soyshttpovermc-core
               （全部类 + resources + META-INF/services）打进本模块。

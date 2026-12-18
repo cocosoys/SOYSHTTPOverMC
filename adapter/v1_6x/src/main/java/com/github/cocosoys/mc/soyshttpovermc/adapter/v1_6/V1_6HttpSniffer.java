@@ -14,10 +14,16 @@ import com.github.cocosoys.mc.soyshttpovermc.web.http.sniffer.HttpByteProtocol;
 import com.github.cocosoys.mc.soyshttpovermc.web.http.sniffer.HttpSnifferDeps;
 import com.github.cocosoys.mc.soyshttpovermc.util.HttpFrames;
 import com.github.cocosoys.mc.soyshttpovermc.web.proto.FrameProto;
+import com.github.cocosoys.mc.soyshttpovermc.web.upstream.UpgradeTunnel;
+import com.github.cocosoys.mc.soyshttpovermc.web.upstream.UpstreamRegistry;
+import com.github.cocosoys.mc.soyshttpovermc.web.upstream.WsClientBridge;
+import com.github.cocosoys.mc.soyshttpovermc.web.upstream.WsTunnel;
+import com.github.cocosoys.mc.soyshttpovermc.web.upstream.WsTunnelMeta;
 
 import java.io.BufferedInputStream;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
 import java.io.FilterOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -31,18 +37,24 @@ import java.net.SocketAddress;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Deque;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.BlockingQueue;
-import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLSocket;
 
 /**
@@ -83,12 +95,35 @@ public class V1_6HttpSniffer {
     private final int keepAliveIdleSeconds;
 
     private final ThreadPoolExecutor executor;
+    /** 已进入 HTTP 处理的 Socket（卸载时关闭，解除阻塞读）。 */
+    private final Set<Socket> activeSockets =
+            Collections.newSetFromMap(new ConcurrentHashMap<Socket, Boolean>());
+    /** 活跃 WebSocket 客户端桥（卸载时关闭并等待线程退出）。 */
+    private final Set<V1_6SocketClientBridge> activeBridges =
+            Collections.newSetFromMap(new ConcurrentHashMap<V1_6SocketClientBridge, Boolean>());
 
     private static final class Replaced {
         Thread thread;
         Field dField;
         ServerSocket original;
         SniffingServerSocket sniffing;
+    }
+
+    /** 单个 HTTP 请求处理结果：普通响应字节，或已升级为 WebSocket 并移交桥线程。 */
+    private static final class HttpOutcome {
+        final byte[] response;
+        final boolean websocketUpgraded;
+
+        private HttpOutcome(byte[] response, boolean websocketUpgraded) {
+            this.response = response;
+            this.websocketUpgraded = websocketUpgraded;
+        }
+
+        static HttpOutcome of(byte[] response) {
+            return new HttpOutcome(response, false);
+        }
+
+        static final HttpOutcome WS = new HttpOutcome(null, true);
     }
 
     private final List<Replaced> replaced = new ArrayList<>();
@@ -137,22 +172,9 @@ public class V1_6HttpSniffer {
                 d.set(t, sniffing); // final 实例字段反射 set（服务端 Java 8 运行）
                 // 竞态修复：Listen thread 可能正阻塞在旧 ServerSocket.accept()（字段替换不影响已发出的 accept）。
                 // 实证：setSoTimeout 无法唤醒已阻塞的原生 accept0（Java8/Windows），旧 accept 只在拿到连接后 goto 0
-                // 才重新 getfield 新字段。因此：此时 forward 线程尚未启动，主动向旧端口发一个占位连接，让旧 accept
-                // 返回（run() 处理占位连接→goto 0→getfield 新字段 SniffingServerSocket），随后再启动转发线程。
-                Socket wake = null;
-                try {
-                    wake = new Socket();
-                    wake.connect(new java.net.InetSocketAddress("127.0.0.1", orig.getLocalPort()), 1000);
-                    Thread.sleep(100); // 等旧 accept 返回并 goto 0 完成切换
-                } catch (Throwable wakeEx) {
-                    log.warnT("log.adapter.v16.wake-failed", "[adapter/v1_6] 占位连接唤醒旧 accept 失败", wakeEx);
-                } finally {
-                    try {
-                        if (wake != null) wake.close();
-                    } catch (Throwable ignored) {
-                    }
-                }
-                sniffing.startForward(); // 旧 accept 已切换到新字段后再启动转发线程
+                // 才重新 getfield 新字段。因此：主动向旧端口发一个占位连接，让旧 accept 返回
+                // （run() 处理占位连接→goto 0→getfield 新字段 SniffingServerSocket）。
+                sendWake(orig.getLocalPort(), "log.adapter.v16.wake-failed", "[adapter/v1_6] 占位连接唤醒旧 accept 失败");
                 Replaced r = new Replaced();
                 r.thread = t;
                 r.dField = d;
@@ -173,15 +195,76 @@ public class V1_6HttpSniffer {
     }
 
     public void uninstall() {
+        // 1) 恢复原 ServerSocket，并让可能仍阻塞在旧 wrapper.accept() 的 MC 连接线程尽快返回并重读字段
         for (Replaced r : replaced) {
             try {
+                boolean waiting = r.sniffing.markStopped();
                 r.dField.set(r.thread, r.original); // 恢复原 ServerSocket
-                r.sniffing.stop();
+                if (waiting) {
+                    sendWake(r.original.getLocalPort(), "log.adapter.v16.wake-failed",
+                            "[adapter/v1_6] 占位连接唤醒旧 accept 失败");
+                }
             } catch (Throwable ignored) {
             }
         }
         replaced.clear();
+        // 2) 关闭活跃 WS 桥与普通 HTTP socket，解除阻塞 read
+        List<V1_6SocketClientBridge> bridges = new ArrayList<V1_6SocketClientBridge>(activeBridges);
+        for (V1_6SocketClientBridge b : bridges) {
+            try {
+                b.closeNow();
+            } catch (Throwable ignored) {
+            }
+        }
+        for (Socket s : new ArrayList<Socket>(activeSockets)) {
+            closeQuietly(s);
+        }
+        // 3) 停 HTTP 线程池并等待终止
         executor.shutdownNow();
+        awaitExecutorTermination(executor, 2000);
+        // 4) 等待 WS 读写线程退出（有界；使用关闭前快照，避免桥自我摘除后漏 join）
+        for (V1_6SocketClientBridge b : bridges) {
+            try {
+                b.joinThreads(2000);
+            } catch (Throwable ignored) {
+            }
+        }
+        activeBridges.clear();
+        activeSockets.clear();
+    }
+
+    private static void awaitExecutorTermination(java.util.concurrent.ExecutorService ex, long timeoutMs) {
+        try {
+            if (!ex.awaitTermination(timeoutMs, TimeUnit.MILLISECONDS)) {
+                ex.shutdownNow();
+                ex.awaitTermination(1000, TimeUnit.MILLISECONDS);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            ex.shutdownNow();
+        }
+    }
+
+    private void sendWake(int port, String logKey, String logDefault) {
+        Socket wake = null;
+        try {
+            wake = new Socket();
+            wake.connect(new java.net.InetSocketAddress("127.0.0.1", port), 1000);
+        } catch (Throwable wakeEx) {
+            log.warnT(logKey, logDefault, wakeEx);
+        } finally {
+            closeQuietly(wake);
+        }
+    }
+
+    private static void closeQuietly(Socket s) {
+        if (s == null) {
+            return;
+        }
+        try {
+            s.close();
+        } catch (Throwable ignored) {
+        }
     }
 
     private List<Thread> findConnectionThreads() {
@@ -210,11 +293,20 @@ public class V1_6HttpSniffer {
     }
 
     private void serveHttp(InputStream in, OutputStream out, Socket socket, String ip, boolean tls) {
+        boolean handedOff = false;
         try {
+            activeSockets.add(socket);
             BufferedInputStream bin = new BufferedInputStream(in);
             ByteArrayOutputStream buf = new ByteArrayOutputStream(1024);
             while (true) {
-                int b = bin.read();
+                int b;
+                try {
+                    b = bin.read();
+                } catch (SocketTimeoutException ste) {
+                    // keep-alive 等待下一请求期间的空闲超时：正常关闭，不刷 WARN
+                    log.debugT("log.adapter.v16.keepalive-timeout", "[adapter/v1_6] keep-alive 空闲超时关闭: {0}", ip);
+                    break;
+                }
                 if (b < 0) {
                     break;
                 }
@@ -230,28 +322,69 @@ public class V1_6HttpSniffer {
                     continue;
                 }
                 boolean keepAlive = HttpByteProtocol.isKeepAlive(p.version, p.headers);
-                byte[] resp = handleHttp(p, ip, tls);
-                out.write(resp);
+                HttpOutcome outcome = handleHttp(p, ip, tls, bin, out, socket);
+                if (outcome.websocketUpgraded) {
+                    handedOff = true;
+                    return;
+                }
+                out.write(outcome.response);
                 out.flush();
                 if (!keepAlive) {
                     break;
                 }
+                try {
+                    socket.setSoTimeout(Math.max(1, keepAliveIdleSeconds) * 1000);
+                } catch (Throwable ignored) {
+                }
                 buf.reset();
             }
         } catch (Exception e) {
-            log.warnT("log.adapter.v16.handle-failed", "[adapter/v1_6] HTTP 连接处理异常: {0} - {1}", ip, e, e);
+            if (isNormalDisconnect(e)) {
+                log.debugT("log.adapter.v16.handle-closed", "[adapter/v1_6] HTTP 连接断开: {0} - {1}", ip, e.toString());
+            } else {
+                log.warnT("log.adapter.v16.handle-failed", "[adapter/v1_6] HTTP 连接处理异常: {0} - {1}", ip, String.valueOf(e), e);
+            }
         } finally {
-            try {
-                socket.close();
-            } catch (Throwable ignored) {
+            activeSockets.remove(socket);
+            if (!handedOff) {
+                closeQuietly(socket);
             }
         }
     }
 
+    /** EOF / SocketException / SocketTimeoutException / 连接关闭类 SSLException 均视为正常断开。 */
+    private static boolean isNormalDisconnect(Throwable t) {
+        if (t instanceof EOFException || t instanceof SocketException || t instanceof SocketTimeoutException) {
+            return true;
+        }
+        if (t instanceof SSLException) {
+            String msg = t.getMessage();
+            if (msg != null) {
+                String low = msg.toLowerCase();
+                if (low.contains("socket is closed") || low.contains("connection reset")
+                        || low.contains("broken pipe") || low.contains("closed")) {
+                    return true;
+                }
+            }
+            if (t.getCause() instanceof SocketException) {
+                return true;
+            }
+            if (t.getCause() instanceof IOException) {
+                return isNormalDisconnect(t.getCause());
+            }
+        }
+        if (t.getCause() != null && t.getCause() != t && !(t instanceof SSLException)) {
+            return isNormalDisconnect(t.getCause());
+        }
+        return false;
+    }
+
     /**
-     * 处理单个 HTTP 请求（core 网关策略链 + 后端），返回完整响应字节。
+     * 处理单个 HTTP 请求（core 网关策略链 + 后端），返回完整响应字节或 WebSocket 升级移交结果。
+     * WebSocket 升级同样先经过网关准入与 ready 检查，不能绕过鉴权。
      */
-    private byte[] handleHttp(HttpByteProtocol.ParsedRequest p, String ip, boolean tls) {
+    private HttpOutcome handleHttp(HttpByteProtocol.ParsedRequest p, String ip, boolean tls,
+                                   BufferedInputStream bin, OutputStream out, Socket socket) {
         long t0 = System.nanoTime();
         int code = 200;
         try {
@@ -267,16 +400,37 @@ public class V1_6HttpSniffer {
                 PolicyResult res = oc.result;
                 if (!res.isAllow()) {
                     code = res.getStatusCode();
-                    return buildDeny(res);
+                    return HttpOutcome.of(buildDeny(res));
                 }
             }
             if (!ready.getAsBoolean()) {
                 code = 503;
-                return buildRaw("HTTP-Over-MC tunnel not ready", 503);
+                return HttpOutcome.of(buildRaw("HTTP-Over-MC tunnel not ready", 503));
             }
             if (p.headers != null) {
                 p.headers.put(ApiRequestContext.HEADER_REMOTE_IP, ip);
             }
+
+            // WebSocket 升级隧道：复用共享 WsTunnel 状态机，连接级读写由 V1_6SocketClientBridge 桥接
+            UpstreamRegistry upstreams = deps.upstreamRegistry();
+            if (upstreams != null && UpgradeTunnel.isWebSocketUpgrade(p.headers)) {
+                UpstreamRegistry.Route route = upstreams.match(p.path);
+                if (route != null && route.getTarget().isWebsocket()) {
+                    code = 101;
+                    WsTunnelMeta meta = new WsTunnelMeta(tls, p.method, p.path, ip, p.headers,
+                            route.getTarget(), route.getPrefix());
+                    V1_6SocketClientBridge bridge = new V1_6SocketClientBridge(bin, out, socket, ip, tls);
+                    try {
+                        WsTunnel tunnel = WsTunnel.start(meta, bridge);
+                        bridge.bindTunnel(tunnel);
+                    } catch (Throwable t) {
+                        bridge.closeNow();
+                        throw t instanceof Exception ? (Exception) t : new RuntimeException(t);
+                    }
+                    return HttpOutcome.WS;
+                }
+            }
+
             FrameProto.HttpResponseFrame resp = handler.handle(p.method, p.path, p.headers, p.body);
             code = resp.getStatusCode();
             byte[] body = resp.getBody().toByteArray();
@@ -290,7 +444,7 @@ public class V1_6HttpSniffer {
                 etag = '"' + HttpByteProtocol.sha256hex(body) + '"';
                 String inm = p.headers.get("If-None-Match");
                 if (inm != null && inm.trim().equals(etag)) {
-                    return buildNotModified(etag, HttpByteProtocol.cacheControlFor(p.path, contentType));
+                    return HttpOutcome.of(buildNotModified(etag, HttpByteProtocol.cacheControlFor(p.path, contentType)));
                 }
             }
 
@@ -331,15 +485,15 @@ public class V1_6HttpSniffer {
             sb.append(keepAlive ? "Connection: keep-alive\r\n" : "Connection: close\r\n");
             sb.append("\r\n");
             byte[] head = sb.toString().getBytes(StandardCharsets.US_ASCII);
-            byte[] out = new byte[head.length + body.length];
-            System.arraycopy(head, 0, out, 0, head.length);
-            System.arraycopy(body, 0, out, head.length, body.length);
-            return out;
+            byte[] respBytes = new byte[head.length + body.length];
+            System.arraycopy(head, 0, respBytes, 0, head.length);
+            System.arraycopy(body, 0, respBytes, head.length, body.length);
+            return HttpOutcome.of(respBytes);
         } catch (Exception e) {
             code = 502;
             log.warnT("log.adapter.v16.tunnel-failed", "[adapter/v1_6] 隧道转换失败", e);
-            return buildRaw("HTTP-Over-MC tunnel error: "
-                    + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()), 502);
+            return HttpOutcome.of(buildRaw("HTTP-Over-MC tunnel error: "
+                    + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()), 502));
         } finally {
             long dtUs = (System.nanoTime() - t0) / 1000;
             stats.recordRequest(p.method, p.path, code, dtUs);
@@ -400,6 +554,379 @@ public class V1_6HttpSniffer {
         } catch (Exception e) {
             return ("HTTP/1.1 " + res.getStatusCode() + " Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                     .getBytes(StandardCharsets.US_ASCII);
+        }
+    }
+
+    // ===== 连接级 WebSocket 客户端桥（纯阻塞 Socket，复用共享 WsTunnel 状态机） =====
+
+    /**
+     * 把阻塞 Socket 的读写桥接为 {@link WsClientBridge}：
+     * <ul>
+     *   <li>写回（101 / 上游数据 / 错误响应）经有界队列 + 独立写线程按序写入 {@code out}，
+     *       避免阻塞共享上游 Netty eventLoop；队列高/低水位主动调用
+     *       {@link WsTunnel#onClientWritabilityChanged(boolean)} 驱动上游背压；</li>
+     *   <li>握手完成后启动独立 daemon 读线程，循环把客户端字节交给
+     *       {@link WsTunnel#onClientBytes(byte[])}，释放原 HTTP 线程池 worker；</li>
+     *   <li>握手期间复用 {@code serveHttp} 已创建的 {@link BufferedInputStream}，不丢失预读字节；
+     *       TLS 连接下 {@code out} 即 SSLSocket 输出流，写回自然经过 TLS 加密。</li>
+     * </ul>
+     */
+    private final class V1_6SocketClientBridge implements WsClientBridge {
+        private static final int MAX_WRITE_QUEUE_BYTES = 256 * 1024;
+        private static final int HIGH_WATER_BYTES = 128 * 1024;
+        private static final int LOW_WATER_BYTES = 32 * 1024;
+        private static final int READ_BUF_BYTES = 8192;
+
+        private final BufferedInputStream in;
+        private final OutputStream out;
+        private final Socket socket;
+        private final String ip;
+        private final boolean tls;
+        private final Object lock = new Object();
+        private final Deque<byte[]> queue = new ArrayDeque<byte[]>();
+        private int queuedBytes;
+        private boolean writing;
+        private boolean closing;
+        private volatile boolean closed;
+        private boolean backpressured;
+        private volatile boolean autoRead = true;
+        private volatile WsTunnel tunnel;
+        private final AtomicBoolean inactiveNotified = new AtomicBoolean(false);
+        private volatile Thread writerThread;
+        private volatile Thread readerThread;
+
+        V1_6SocketClientBridge(BufferedInputStream in, OutputStream out, Socket socket, String ip, boolean tls) {
+            this.in = in;
+            this.out = out;
+            this.socket = socket;
+            this.ip = ip;
+            this.tls = tls;
+            activeBridges.add(this);
+            Thread w = new Thread(this::writeLoop, "SOYS-1_6-WS-Write-" + ip);
+            w.setDaemon(true);
+            this.writerThread = w;
+            w.start();
+        }
+
+        void bindTunnel(WsTunnel t) {
+            this.tunnel = t;
+            boolean bp;
+            synchronized (lock) {
+                bp = backpressured;
+            }
+            if (bp) {
+                try {
+                    t.onClientWritabilityChanged(false);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+
+        @Override
+        public boolean isTls() {
+            return tls;
+        }
+
+        @Override
+        public void writeToClient(byte[] data) {
+            if (data == null || data.length == 0) {
+                return;
+            }
+            boolean notifyBlocked = false;
+            boolean overflow = false;
+            synchronized (lock) {
+                if (closing || closed) {
+                    return;
+                }
+                if (queuedBytes + data.length > MAX_WRITE_QUEUE_BYTES) {
+                    overflow = true;
+                } else {
+                    queue.addLast(data);
+                    queuedBytes += data.length;
+                    if (!backpressured && queuedBytes >= HIGH_WATER_BYTES) {
+                        backpressured = true;
+                        notifyBlocked = true;
+                    }
+                    lock.notifyAll();
+                }
+            }
+            if (overflow) {
+                log.warnT("log.adapter.v16.ws-write-overflow",
+                        "[adapter/v1_6] WebSocket 客户端写队列溢出({0} bytes 待写)，关闭连接: {1}",
+                        String.valueOf(MAX_WRITE_QUEUE_BYTES), ip);
+                closeNow();
+                return;
+            }
+            if (notifyBlocked) {
+                WsTunnel t = tunnel;
+                if (t != null) {
+                    try {
+                        t.onClientWritabilityChanged(false);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        }
+
+        @Override
+        public void closeClient() {
+            synchronized (lock) {
+                if (closed) {
+                    return;
+                }
+                closing = true;
+                // 写线程会先按序写完队列中剩余字节（如错误响应），再关闭 socket
+                lock.notifyAll();
+            }
+        }
+
+        /** 卸载/异常时立即强关：清空队列并直接关闭底层 socket。 */
+        void closeNow() {
+            synchronized (lock) {
+                if (closed) {
+                    return;
+                }
+                closed = true;
+                closing = true;
+                queue.clear();
+                queuedBytes = 0;
+                writing = false;
+                lock.notifyAll();
+            }
+            closeQuietly(socket);
+            notifyInactiveOnce();
+        }
+
+        @Override
+        public void setClientAutoRead(boolean autoRead) {
+            this.autoRead = autoRead;
+            synchronized (lock) {
+                lock.notifyAll();
+            }
+        }
+
+        @Override
+        public boolean isClientWritable() {
+            synchronized (lock) {
+                return !closed && !closing && queuedBytes < HIGH_WATER_BYTES;
+            }
+        }
+
+        @Override
+        public boolean isClientActive() {
+            return !closed && !socket.isClosed();
+        }
+
+        @Override
+        public void installClientRelay(WsTunnel t) {
+            this.tunnel = t;
+            boolean isClosed;
+            boolean bp;
+            synchronized (lock) {
+                isClosed = closed || closing;
+                bp = backpressured;
+            }
+            if (isClosed) {
+                try {
+                    t.onClientInactive();
+                } catch (Throwable ignored) {
+                }
+                return;
+            }
+            if (bp) {
+                try {
+                    t.onClientWritabilityChanged(false);
+                } catch (Throwable ignored) {
+                }
+            }
+            startReaderThread();
+        }
+
+        private void startReaderThread() {
+            synchronized (lock) {
+                if (readerThread != null || closed || closing) {
+                    return;
+                }
+                Thread r = new Thread(this::readLoop, "SOYS-1_6-WS-Read-" + ip);
+                r.setDaemon(true);
+                readerThread = r;
+                r.start();
+            }
+        }
+
+        private void writeLoop() {
+            try {
+                while (true) {
+                    byte[] data;
+                    synchronized (lock) {
+                        while (queue.isEmpty() && !closing && !closed) {
+                            lock.wait();
+                        }
+                        if (closed) {
+                            break;
+                        }
+                        if (queue.isEmpty() && closing) {
+                            break;
+                        }
+                        data = queue.pollFirst();
+                        if (data == null) {
+                            continue;
+                        }
+                        // queuedBytes 包含正在写入的块，写成功后才扣减，保证背压水位反映真实未完成字节
+                        writing = true;
+                    }
+                    boolean writeOk = false;
+                    try {
+                        out.write(data);
+                        out.flush();
+                        writeOk = true;
+                    } catch (Throwable e) {
+                        if (isNormalDisconnect(e)) {
+                            log.debugT("log.adapter.v16.ws-write-closed",
+                                    "[adapter/v1_6] WebSocket 客户端写端断开: {0} - {1}", ip, e.toString());
+                        } else {
+                            log.warnT("log.adapter.v16.ws-write-failed",
+                                    "[adapter/v1_6] WebSocket 写回客户端失败: {0} - {1}", ip, String.valueOf(e), e);
+                        }
+                        synchronized (lock) {
+                            queue.clear();
+                            queuedBytes = 0;
+                            closing = true;
+                            writing = false;
+                            lock.notifyAll();
+                        }
+                        closeQuietly(socket);
+                        return;
+                    } finally {
+                        if (writeOk) {
+                            boolean notifyWritable = false;
+                            synchronized (lock) {
+                                if (!closed) {
+                                    queuedBytes = Math.max(0, queuedBytes - data.length);
+                                    if (backpressured && queuedBytes <= LOW_WATER_BYTES) {
+                                        backpressured = false;
+                                        notifyWritable = true;
+                                    }
+                                }
+                                writing = false;
+                                if (queue.isEmpty() && closing) {
+                                    lock.notifyAll();
+                                }
+                            }
+                            if (notifyWritable) {
+                                WsTunnel t = tunnel;
+                                if (t != null) {
+                                    try {
+                                        t.onClientWritabilityChanged(true);
+                                    } catch (Throwable ignored) {
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            } finally {
+                finishClose();
+            }
+        }
+
+        private void readLoop() {
+            byte[] buf = new byte[READ_BUF_BYTES];
+            try {
+                while (!closed) {
+                    waitWhilePaused();
+                    if (closed) {
+                        break;
+                    }
+                    int n = in.read(buf);
+                    if (n < 0) {
+                        break;
+                    }
+                    if (n == 0) {
+                        continue;
+                    }
+                    waitWhilePaused();
+                    if (closed) {
+                        break;
+                    }
+                    WsTunnel t = tunnel;
+                    if (t == null) {
+                        break;
+                    }
+                    t.onClientBytes(Arrays.copyOf(buf, n));
+                }
+            } catch (Throwable e) {
+                if (!closed) {
+                    if (isNormalDisconnect(e)) {
+                        log.debugT("log.adapter.v16.ws-client-closed",
+                                "[adapter/v1_6] WebSocket 客户端读端断开: {0} - {1}", ip, e.toString());
+                    } else {
+                        log.warnT("log.adapter.v16.ws-client-error",
+                                "[adapter/v1_6] WebSocket 客户端读异常: {0} - {1}", ip, String.valueOf(e), e);
+                    }
+                }
+            } finally {
+                notifyInactiveOnce();
+                closeClient();
+            }
+        }
+
+        private void waitWhilePaused() throws InterruptedException {
+            synchronized (lock) {
+                while (!autoRead && !closed && !closing) {
+                    lock.wait();
+                }
+            }
+        }
+
+        private void notifyInactiveOnce() {
+            if (inactiveNotified.compareAndSet(false, true)) {
+                WsTunnel t = tunnel;
+                if (t != null) {
+                    try {
+                        t.onClientInactive();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        }
+
+        private void finishClose() {
+            synchronized (lock) {
+                closed = true;
+                closing = true;
+                queue.clear();
+                queuedBytes = 0;
+                writing = false;
+                lock.notifyAll();
+            }
+            closeQuietly(socket);
+            activeBridges.remove(this);
+            activeSockets.remove(socket);
+            notifyInactiveOnce();
+        }
+
+        void joinThreads(long timeoutMs) {
+            long deadline = System.currentTimeMillis() + Math.max(100, timeoutMs);
+            joinOne(readerThread, deadline);
+            joinOne(writerThread, deadline);
+        }
+
+        private void joinOne(Thread t, long deadline) {
+            if (t == null || t == Thread.currentThread()) {
+                return;
+            }
+            long left = deadline - System.currentTimeMillis();
+            if (left <= 0) {
+                return;
+            }
+            try {
+                t.join(left);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 
@@ -479,85 +1006,65 @@ public class V1_6HttpSniffer {
         }
     }
 
-    // ===== 内部类：转发型 ServerSocket =====
+    // ===== 内部类：直连型 ServerSocket 包装 =====
 
     /**
-     * 包装原监听 ServerSocket：独立线程 accept，转发为 SmartSocket；不重新绑定端口。
+     * 包装原监听 ServerSocket：MC 连接线程每次调用 {@code accept()} 时直接委托给 {@code real.accept()}
+     * 并包装为 {@link SmartSocket}。
+     *
+     * <p>不再使用独立的转发 accept 线程与队列：1.6.4 的连接线程本身在 run() 循环里逐轮
+     * {@code getfield d} 后调用 {@code accept()}，直连委托可以避免插件卸载时 accept 线程
+     * 永久阻塞在 {@code real.accept()} 而持有 PluginClassLoader（导致停服 CME / 类加载器泄漏）。</p>
      */
     final class SniffingServerSocket extends ServerSocket {
         private final ServerSocket real;
-        private final BlockingQueue<SmartSocket> queue = new LinkedBlockingQueue<>();
+        private final Object gate = new Object();
         private volatile boolean stopped;
-        private volatile Thread acceptThread;
+        /** 当前是否有 MC 线程正阻塞在本包装器的 real.accept() 中（受 gate 保护）。 */
+        private boolean waiting;
 
         SniffingServerSocket(ServerSocket real) throws IOException {
             super();
             this.real = real;
-            // 不自动启动转发线程：install() 先用占位连接唤醒旧 accept（此时旧 accept 是唯一 accept 者，
-            // 保证占位连接被它拿到并 goto 0 切换新字段），随后显式 startForward()。
-        }
-
-        synchronized void startForward() {
-            if (acceptThread != null) {
-                return;
-            }
-            acceptThread = new Thread(this::acceptLoop, "SOYS-1_6-forward");
-            acceptThread.setDaemon(true);
-            acceptThread.start();
-        }
-
-        private void acceptLoop() {
-            while (!stopped) {
-                try {
-                    Socket s = real.accept();
-                    queue.put(new SmartSocket(s));
-                } catch (Exception e) {
-                    if (stopped) {
-                        break;
-                    }
-                    log.debugT("log.adapter.v16.accept-failed", "[adapter/v1_6] 转发 accept 异常", e);
-                    try {
-                        Thread.sleep(50);
-                    } catch (InterruptedException ie) {
-                        break;
-                    }
-                }
-            }
         }
 
         @Override
         public Socket accept() throws IOException {
-            while (!stopped) {
-                try {
-                    SmartSocket s = queue.poll(200, TimeUnit.MILLISECONDS);
-                    if (s != null) {
-                        return s;
-                    }
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    throw new SocketException("interrupted");
+            synchronized (gate) {
+                if (stopped) {
+                    throw new SocketException("sniffing server socket stopped");
+                }
+                waiting = true;
+            }
+            Socket s;
+            try {
+                s = real.accept();
+            } finally {
+                synchronized (gate) {
+                    waiting = false;
                 }
             }
-            throw new SocketException("sniffing server socket stopped");
+            if (stopped) {
+                closeQuietly(s);
+                throw new SocketException("sniffing server socket stopped");
+            }
+            return new SmartSocket(s);
+        }
+
+        /** 标记停止并返回停止前是否有 MC 线程阻塞在 accept()（供卸载时发占位连接唤醒）。 */
+        boolean markStopped() {
+            synchronized (gate) {
+                stopped = true;
+                return waiting;
+            }
         }
 
         @Override
         public void close() throws IOException {
-            stop();
+            markStopped();
             try {
                 real.close();
             } catch (Throwable ignored) {
-            }
-        }
-
-        void stop() {
-            stopped = true;
-            Thread at = acceptThread;
-            if (at != null) {
-                try {
-                    at.interrupt();
-                } catch (Throwable ignored) {
-                }
             }
         }
 

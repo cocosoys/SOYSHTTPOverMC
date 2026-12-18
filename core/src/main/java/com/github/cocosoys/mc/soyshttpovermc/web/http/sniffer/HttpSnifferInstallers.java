@@ -2,9 +2,8 @@ package com.github.cocosoys.mc.soyshttpovermc.web.http.sniffer;
 
 import lombok.CustomLog;
 
+import java.util.Iterator;
 import java.util.ServiceLoader;
-import java.util.logging.Level;
-import java.util.logging.Logger;
 
 /**
  * {@link HttpSnifferInstaller} 门面：通过 ServiceLoader 加载各版本 adapter 注册的安装器，
@@ -31,12 +30,38 @@ public final class HttpSnifferInstallers {
         try {
             ServiceLoader<HttpSnifferInstaller> sl = ServiceLoader.load(
                     HttpSnifferInstaller.class, HttpSnifferInstallers.class.getClassLoader());
+            Iterator<HttpSnifferInstaller> it = sl.iterator();
             HttpSnifferInstaller first = null;
-            for (HttpSnifferInstaller inst : sl) {
+            int attempts = 0;
+            while (attempts++ < 64) {
+                HttpSnifferInstaller inst;
+                try {
+                    if (!it.hasNext()) {
+                        break;
+                    }
+                    inst = it.next();
+                } catch (Throwable providerError) {
+                    // 单个 provider 类加载失败（典型：adapter 用高版本 JDK 编译，在旧 JVM 上抛
+                    // UnsupportedClassVersionError）不应吞掉根因，也不应阻止继续扫描其它 provider。
+                    log.warnT("log.sniffer.load-failed", "HttpSnifferInstaller 加载失败: {0}",
+                            describeError(providerError), providerError);
+                    continue;
+                }
+                if (inst == null) {
+                    continue;
+                }
                 if (first == null) {
                     first = inst;
                 }
-                if (inst.supported()) {
+                boolean supported;
+                try {
+                    supported = inst.supported();
+                } catch (Throwable supportError) {
+                    log.warnT("log.sniffer.load-failed", "HttpSnifferInstaller 加载失败: {0}",
+                            describeError(supportError), supportError);
+                    continue;
+                }
+                if (supported) {
                     cached = inst;
                     log.infoT("log.sniffer.hit", "HttpSnifferInstaller 命中: {0}", inst.id());
                     return inst;
@@ -46,11 +71,28 @@ public final class HttpSnifferInstallers {
             if (first != null) {
                 log.infoT("log.sniffer.scanned-none", "HttpSnifferInstaller 已扫描但均不支持: {0}", first.getClass().getName());
             } else {
-                log.infoT("log.sniffer.no-services", "HttpSnifferInstaller 无可用实现（未注册 services）");
+                log.debugT("log.sniffer.no-services", "HttpSnifferInstaller 无可用实现（未注册 services）");
             }
         } catch (Throwable t) {
-            log.warnT("log.sniffer.load-failed", "HttpSnifferInstaller 加载失败", t);
+            log.warnT("log.sniffer.load-failed", "HttpSnifferInstaller 加载失败: {0}",
+                    describeError(t), t);
         }
         return new HttpSnifferInstaller.Unsupported("no supported installer");
+    }
+
+    private static String describeError(Throwable t) {
+        if (t == null) {
+            return "unknown";
+        }
+        Throwable root = t;
+        while (root.getCause() != null && root.getCause() != root) {
+            root = root.getCause();
+        }
+        String msg = root.getMessage();
+        String rootDesc = root.getClass().getName() + (msg == null || msg.isEmpty() ? "" : ": " + msg);
+        if (root == t) {
+            return rootDesc;
+        }
+        return t.getClass().getName() + " (root cause: " + rootDesc + ")";
     }
 }

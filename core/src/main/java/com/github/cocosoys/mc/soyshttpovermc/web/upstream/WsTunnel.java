@@ -23,8 +23,11 @@ import lombok.CustomLog;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
@@ -69,6 +72,9 @@ public final class WsTunnel {
 
     /** 按上游 baseUrl 统计活跃隧道数，用于 maxTunnels 限流。 */
     private static final Map<String, AtomicInteger> ACTIVE = new ConcurrentHashMap<String, AtomicInteger>();
+    /** 当前活跃隧道实例（用于插件卸载/重载时统一关闭上游与客户端连接）。 */
+    private static final Set<WsTunnel> ACTIVE_TUNNELS =
+            Collections.newSetFromMap(new ConcurrentHashMap<WsTunnel, Boolean>());
 
     /** 上游侧共享 eventLoop（独立于客户端/服务端 eventLoop，避免跨版本 relocated netty 线程耦合）。 */
     private static final Object GROUP_LOCK = new Object();
@@ -96,6 +102,7 @@ public final class WsTunnel {
      */
     public static WsTunnel start(WsTunnelMeta meta, WsClientBridge client) {
         WsTunnel tunnel = new WsTunnel(meta, client);
+        ACTIVE_TUNNELS.add(tunnel);
         tunnel.connect();
         return tunnel;
     }
@@ -108,7 +115,7 @@ public final class WsTunnel {
         final UpstreamTarget target = meta.getTarget();
         final int current = counter.incrementAndGet();
         if (current > target.getMaxTunnels()) {
-            counter.decrementAndGet();
+            releaseCounter();
             log.warnT("log.upstream.ws-limit", "WebSocket 隧道数已达上限({0})，拒绝 {1}",
                     String.valueOf(target.getMaxTunnels()), meta.getCleanPath());
             writeErrorAndClose(503, "Service Unavailable", "too many tunnels");
@@ -362,6 +369,7 @@ public final class WsTunnel {
 
     private void releaseCounter() {
         if (released.compareAndSet(false, true)) {
+            ACTIVE_TUNNELS.remove(this);
             counter.decrementAndGet();
         }
     }
@@ -480,13 +488,51 @@ public final class WsTunnel {
         return total;
     }
 
-    /** 关停共享上游 eventLoop（插件卸载时调用；可被再次 start 重建）。 */
+    /** 插件卸载时关闭本隧道：立即释放计数、关闭上游 channel 与客户端连接（幂等）。 */
+    private void closeFromShutdown() {
+        releaseCounter();
+        Channel up = upstream;
+        if (up != null) {
+            try {
+                up.close();
+            } catch (Throwable ignored) {
+            }
+        }
+        try {
+            client.closeClient();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * 关停共享上游 eventLoop（插件卸载时调用；可被再次 start 重建）。
+     *
+     * <p>先主动关闭所有活跃隧道（上游 channel + 客户端桥），再同步等待共享 eventLoop 终止
+     * （有界等待，避免 stop 挂死）。这样 {@code onDisable()} 返回时不会再有 SOYS-WS-Upstream 线程
+     * 回调插件类，避免低版本服务端卸载插件时 ClassLoader 并发触发 CME。</p>
+     */
     public static void shutdown() {
+        EventLoopGroup g;
         synchronized (GROUP_LOCK) {
-            EventLoopGroup g = SHARED_GROUP;
+            g = SHARED_GROUP;
             SHARED_GROUP = null;
-            if (g != null) {
-                g.shutdownGracefully(0, 2, TimeUnit.SECONDS);
+        }
+        for (WsTunnel t : new ArrayList<WsTunnel>(ACTIVE_TUNNELS)) {
+            try {
+                t.closeFromShutdown();
+            } catch (Throwable ignored) {
+            }
+        }
+        ACTIVE_TUNNELS.clear();
+        if (g != null) {
+            io.netty.util.concurrent.Future<?> f = g.shutdownGracefully(0, 2, TimeUnit.SECONDS);
+            f.awaitUninterruptibly(3000);
+            if (!f.isDone()) {
+                g.shutdownNow();
+                f.awaitUninterruptibly(1000);
+            }
+            if (!f.isDone()) {
+                log.warnT("log.upstream.ws-shutdown-timeout", "WebSocket 上游 eventLoop 未在限时内终止");
             }
         }
     }

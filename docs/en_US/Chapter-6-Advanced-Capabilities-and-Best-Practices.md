@@ -164,7 +164,7 @@ Compile JDKs are switched via Maven Toolchains (`~/.m2/toolchains.xml` declaring
 
 | Supported versions | Module | Compile baseline (vendored lib/) | Artifact | Sniffer capability difference |
 | --- | --- | --- | --- | --- |
-| 1.6.x (min 1.6.4) | `adapter/v1_6x` | craftbukkit-1.6.4 | `SOYSHTTPOverMC-1_6-<version>.jar` | 1.6.4 has no Netty → **same-port sniffing unsupported**; use `http-backend.mode: standalone-server` |
+| 1.6.x (min 1.6.4) | `adapter/v1_6x` | craftbukkit-1.6.4 | `SOYSHTTPOverMC-1_6-<version>.jar` | 1.6.4 has no Netty → connection-level sniffing (reflection-replaced listening ServerSocket with first-packet divert) supports same-port HTTP/TLS/WebSocket; `http-backend.mode: standalone-server` remains available |
 | 1.7.x (target 1.7.10) | `adapter/v1_7x` | craftbukkit-1.7.10 | `SOYSHTTPOverMC-1_7-<version>.jar` | 1.7.10 ships Netty → **same-port sniffing supported** (reflection resolves v1_7_R4 ServerConnection via method-name + field-type dual channel) |
 
 Both modules carry version-specific adaptation: ① **Platform overrides** (1.6.4 / 1.7.10 `YamlConfiguration.loadConfiguration(File)` has no explicit encoding entry → `V1_6YamlIo` / `V1_7YamlIo` implement UTF-8 I/O themselves, wired in via `loadYaml/saveYaml` overrides in `V1_6PlatformAdapter` / `V1_7PlatformAdapter`); ② **AdapterActivator entry points** (registered via ServiceLoader, discovered by adapter/common `AdapterActivators`); ③ **JDBC compat** (`V1_6JdbcCompat` / `V1_7JdbcCompat`).
