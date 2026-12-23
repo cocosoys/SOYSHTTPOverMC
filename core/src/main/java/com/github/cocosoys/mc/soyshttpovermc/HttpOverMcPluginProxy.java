@@ -62,6 +62,7 @@ import com.github.cocosoys.mc.soyshttpovermc.web.gateway.policy.auth.util.AuthUt
 import com.github.cocosoys.mc.soyshttpovermc.web.gateway.policy.tls.TlsContextFactory;
 import com.github.cocosoys.mc.soyshttpovermc.web.http.HttpBackendMode;
 import com.github.cocosoys.mc.soyshttpovermc.web.http.HttpRequestHandler;
+import com.github.cocosoys.mc.soyshttpovermc.web.http.TrustedProxyPolicy;
 import com.github.cocosoys.mc.soyshttpovermc.web.http.handler.direct.DirectRequestHandler;
 import com.github.cocosoys.mc.soyshttpovermc.web.http.handler.memory.MemoryQueueRequestHandler;
 import com.github.cocosoys.mc.soyshttpovermc.web.http.handler.netty.NettyEventLoopRequestHandler;
@@ -862,9 +863,12 @@ public class HttpOverMcPluginProxy {
         HttpRequestHandler handler = createHttpBackend(mode);
         plugin.setHttpBackend(handler);
 
+        TrustedProxyPolicy trustedProxyPolicy = buildTrustedProxyPolicy();
+        log.infoT("log.sniffer.trust-proxy", "X-Forwarded-For 信任策略: {0}", trustedProxyPolicy.describe());
+
         if (mode == HttpBackendMode.STANDALONE_SERVER) {
             // 独立服务器模式：启动 StandaloneHttpServer，不安装嗅探器
-            initStandaloneServer(handler, stats);
+            initStandaloneServer(handler, stats, trustedProxyPolicy);
             return;
         }
 
@@ -872,7 +876,6 @@ public class HttpOverMcPluginProxy {
             return;
         }
 
-        boolean trustProxy = coreConfig().getBoolean("mc.trust-proxy", true);
         int httpConcurrency = Math.max(1, coreConfig().getInt("sniffer.http-concurrency", 4));
         int httpQueue = Math.max(1, coreConfig().getInt("sniffer.http-queue-size", 8));
         int keepAliveIdleSeconds = Math.max(1, coreConfig().getInt("sniffer.keep-alive-idle-seconds", 30));
@@ -886,8 +889,8 @@ public class HttpOverMcPluginProxy {
         if (installer.supported()) {
             HttpSnifferDeps deps = new HttpSnifferDeps(plugin, handler, () -> true,
                     plugin.getMaxBody(), stats, plugin.getGateway(),
-                    getTlsEngineSupplier(), getTlsSslContextSupplier(), trustProxy, httpConcurrency, httpQueue,
-                    keepAliveIdleSeconds, upstreams);
+                    getTlsEngineSupplier(), getTlsSslContextSupplier(), trustedProxyPolicy.isEnabled(),
+                    httpConcurrency, httpQueue, keepAliveIdleSeconds, upstreams, trustedProxyPolicy);
             try {
                 Object handle = installer.install(deps);
                 if (handle != null) {
@@ -911,7 +914,7 @@ public class HttpOverMcPluginProxy {
         // 2) 回退 core 内置 SocketSniffer
         SocketSniffer builtinSniffer = new SocketSniffer(plugin, handler,
                 () -> true, plugin.getMaxBody(), stats, plugin.getGateway(),
-                getTlsEngineSupplier(), trustProxy, httpConcurrency, httpQueue, keepAliveIdleSeconds);
+                getTlsEngineSupplier(), trustedProxyPolicy, httpConcurrency, httpQueue, keepAliveIdleSeconds);
         // 注入上游转播路由表：WebSocket 隧道需要它做前缀匹配；
         // 普通 HTTP 前缀转播不依赖本注入（WebFrontendHandler 自行读取 WebRegistry）。
         if (plugin.getWebRegistry() != null) {
@@ -939,10 +942,26 @@ public class HttpOverMcPluginProxy {
         return t.getClass().getName() + " (root cause: " + rootDesc + ")";
     }
 
+    private TrustedProxyPolicy buildTrustedProxyPolicy() {
+        boolean trust = coreConfig().getBoolean("mc.trust-proxy", false);
+        java.util.List<String> cidrs = coreConfig().getStringList("mc.trusted-proxies");
+        TrustedProxyPolicy policy = TrustedProxyPolicy.of(trust, cidrs);
+        for (String invalid : policy.invalidEntries()) {
+            log.warnT("log.sniffer.trust-proxy-invalid-cidr",
+                    "忽略无效的可信代理 CIDR: {0}", invalid);
+        }
+        if (trust && !policy.isEnabled()) {
+            log.warnT("log.sniffer.trust-proxy-no-cidr",
+                    "mc.trust-proxy=true 但 mc.trusted-proxies 为空或全部无效，X-Forwarded-For 将被忽略");
+        }
+        return policy;
+    }
+
     /**
      * 启动独立 HTTP 服务器（standalone-server 模式）。
      */
-    private void initStandaloneServer(HttpRequestHandler handler, RequestStats stats) {
+    private void initStandaloneServer(HttpRequestHandler handler, RequestStats stats,
+                                      TrustedProxyPolicy trustedProxyPolicy) {
         String host = getBackendString("standalone-server", "host", "0.0.0.0");
         int port = getBackendInt("standalone-server", "port", 25565);
         int maxBody = Math.max(1024, plugin.getMaxBody());
@@ -950,7 +969,8 @@ public class HttpOverMcPluginProxy {
         StandaloneHttpServer server = new StandaloneHttpServer(
                 plugin, handler, plugin.getGateway(), stats,
                 host, port, getTlsEngineSupplier(), maxBody,
-                plugin.getWebRegistry() == null ? null : plugin.getWebRegistry().upstreamRegistry());
+                plugin.getWebRegistry() == null ? null : plugin.getWebRegistry().upstreamRegistry(),
+                trustedProxyPolicy);
         plugin.setStandaloneServer(server);
         try {
             server.start();

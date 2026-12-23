@@ -182,7 +182,7 @@ public class HomePageResolver {
         if (webRoot != null) {
             File f = new File(webRoot, rel);
             try {
-                if (webRootCanonical != null && f.getCanonicalPath().startsWith(webRootCanonical) && f.isFile()) {
+                if (webRootCanonical != null && isUnderWebRoot(f) && f.isFile()) {
                     if (maxBytes <= 0 || f.length() <= maxBytes) {
                         byte[] body = readFile(f);
                         if (body != null && body.length > 0) return new Result(f.getName(), body, null);
@@ -210,6 +210,15 @@ public class HomePageResolver {
         } catch (Exception e) {
             return null;
         }
+    }
+
+    private boolean isUnderWebRoot(File f) throws IOException {
+        if (webRootCanonical == null) return false;
+        String canonical = f.getCanonicalPath();
+        if (canonical.equals(webRootCanonical)) return true;
+        String prefix = webRootCanonical.endsWith(File.separator)
+                ? webRootCanonical : webRootCanonical + File.separator;
+        return canonical.startsWith(prefix);
     }
 
     private static byte[] readFile(File f) throws IOException {

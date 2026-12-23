@@ -62,13 +62,8 @@ public class IpAllowlistPolicy extends SecurityPolicy {
     }
 
     private String effectiveIp(GatewayContext ctx) {
-        if (trustProxy) {
-            String xff = ctx.getHeader("X-Forwarded-For");
-            if (xff != null && !xff.isEmpty()) {
-                String first = xff.split(",")[0].trim();
-                if (!first.isEmpty()) return first;
-            }
-        }
+        // XFF 已在嗅探器/独立服务器入口按 mc.trust-proxy + mc.trusted-proxies 统一解析，
+        // 此处只使用已解析的客户端 IP，禁止二次直读可伪造的 X-Forwarded-For 头。
         return ctx.getSocketIp();
     }
 

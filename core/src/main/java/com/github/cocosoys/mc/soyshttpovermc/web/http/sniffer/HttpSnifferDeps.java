@@ -3,11 +3,13 @@ package com.github.cocosoys.mc.soyshttpovermc.web.http.sniffer;
 import com.github.cocosoys.mc.soyshttpovermc.web.RequestStats;
 import com.github.cocosoys.mc.soyshttpovermc.web.gateway.GatewayFilter;
 import com.github.cocosoys.mc.soyshttpovermc.web.http.HttpRequestHandler;
+import com.github.cocosoys.mc.soyshttpovermc.web.http.TrustedProxyPolicy;
 import com.github.cocosoys.mc.soyshttpovermc.web.upstream.UpstreamRegistry;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLContext;
+import java.util.Collections;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
@@ -28,6 +30,7 @@ public final class HttpSnifferDeps {
     private final Supplier<SSLEngine> tlsEngineSupplier;
     private final Supplier<SSLContext> sslContextSupplier;
     private final boolean trustProxy;
+    private final TrustedProxyPolicy trustedProxyPolicy;
     private final int httpConcurrency;
     private final int httpQueue;
     private final int keepAliveIdleSeconds;
@@ -49,6 +52,17 @@ public final class HttpSnifferDeps {
                            boolean trustProxy,
                            int httpConcurrency, int httpQueue, int keepAliveIdleSeconds,
                            UpstreamRegistry upstreamRegistry) {
+        this(plugin, handler, ready, maxBody, stats, gateway, tlsEngineSupplier, sslContextSupplier,
+                trustProxy, httpConcurrency, httpQueue, keepAliveIdleSeconds, upstreamRegistry,
+                TrustedProxyPolicy.of(trustProxy, Collections.<String>emptyList()));
+    }
+
+    public HttpSnifferDeps(JavaPlugin plugin, HttpRequestHandler handler, BooleanSupplier ready,
+                           int maxBody, RequestStats stats, GatewayFilter gateway,
+                           Supplier<SSLEngine> tlsEngineSupplier, Supplier<SSLContext> sslContextSupplier,
+                           boolean trustProxy,
+                           int httpConcurrency, int httpQueue, int keepAliveIdleSeconds,
+                           UpstreamRegistry upstreamRegistry, TrustedProxyPolicy trustedProxyPolicy) {
         this.plugin = plugin;
         this.handler = handler;
         this.ready = ready;
@@ -57,7 +71,9 @@ public final class HttpSnifferDeps {
         this.gateway = gateway;
         this.tlsEngineSupplier = tlsEngineSupplier;
         this.sslContextSupplier = sslContextSupplier;
-        this.trustProxy = trustProxy;
+        this.trustedProxyPolicy = trustedProxyPolicy == null
+                ? TrustedProxyPolicy.of(trustProxy, Collections.<String>emptyList()) : trustedProxyPolicy;
+        this.trustProxy = this.trustedProxyPolicy.isEnabled();
         this.httpConcurrency = httpConcurrency;
         this.httpQueue = httpQueue;
         this.keepAliveIdleSeconds = keepAliveIdleSeconds;
@@ -98,6 +114,10 @@ public final class HttpSnifferDeps {
 
     public boolean trustProxy() {
         return trustProxy;
+    }
+
+    public TrustedProxyPolicy trustedProxyPolicy() {
+        return trustedProxyPolicy;
     }
 
     public int httpConcurrency() {

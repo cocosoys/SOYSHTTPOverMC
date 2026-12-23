@@ -8,6 +8,7 @@ import com.github.cocosoys.mc.soyshttpovermc.web.gateway.GatewayContext;
 import com.github.cocosoys.mc.soyshttpovermc.web.gateway.GatewayFilter;
 import com.github.cocosoys.mc.soyshttpovermc.web.gateway.PolicyResult;
 import com.github.cocosoys.mc.soyshttpovermc.web.http.HttpRequestHandler;
+import com.github.cocosoys.mc.soyshttpovermc.web.http.TrustedProxyPolicy;
 import com.github.cocosoys.mc.soyshttpovermc.web.upstream.UpgradeTunnel;
 import com.github.cocosoys.mc.soyshttpovermc.web.upstream.UpstreamRegistry;
 import com.github.cocosoys.mc.soyshttpovermc.web.upstream.WsClientBridge;
@@ -105,6 +106,7 @@ public abstract class AbstractNettyHttpSniffer {
     private final GatewayFilter gateway;
     private final Supplier<SSLEngine> tlsEngineSupplier;
     private final boolean trustProxy;
+    private final TrustedProxyPolicy trustedProxyPolicy;
     private final int maxBodyBytes;
     private final int keepAliveIdleSeconds;
     /** 上游转播路由表（WebSocket 升级隧道用）；为 null 时仅做普通 HTTP 处理。 */
@@ -140,6 +142,7 @@ public abstract class AbstractNettyHttpSniffer {
         this.gateway = deps.gateway();
         this.tlsEngineSupplier = deps.tlsEngineSupplier();
         this.trustProxy = deps.trustProxy();
+        this.trustedProxyPolicy = deps.trustedProxyPolicy();
         this.maxBodyBytes = deps.maxBody();
         this.keepAliveIdleSeconds = Math.max(1, deps.keepAliveIdleSeconds());
         this.upstreamRegistry = deps.upstreamRegistry();
@@ -833,23 +836,15 @@ public abstract class AbstractNettyHttpSniffer {
     }
 
     private String clientIp(Object ctx, Map<String, String> headers) {
-        if (trustProxy && headers != null) {
-            String xff = headers.get("X-Forwarded-For");
-            if (xff != null && !xff.isEmpty()) {
-                String first = xff.split(",")[0].trim();
-                if (!first.isEmpty()) {
-                    return first;
-                }
-            }
-        }
+        String remoteIp = "0.0.0.0";
         try {
             Object sa = findMethod(channel(ctx).getClass(), "remoteAddress").invoke(channel(ctx));
             if (sa instanceof InetSocketAddress) {
-                return ((InetSocketAddress) sa).getAddress().getHostAddress();
+                remoteIp = ((InetSocketAddress) sa).getAddress().getHostAddress();
             }
         } catch (Throwable ignored) {
         }
-        return "0.0.0.0";
+        return trustedProxyPolicy.resolveClientIp(remoteIp, headers);
     }
 
     // ===== 适配层 WebSocket 客户端桥（反射操作 relocated netty） =====

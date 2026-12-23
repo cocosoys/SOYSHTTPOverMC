@@ -7,6 +7,7 @@ import com.github.cocosoys.mc.soyshttpovermc.web.gateway.GatewayContext;
 import com.github.cocosoys.mc.soyshttpovermc.web.gateway.GatewayFilter;
 import com.github.cocosoys.mc.soyshttpovermc.web.gateway.PolicyResult;
 import com.github.cocosoys.mc.soyshttpovermc.web.http.HttpRequestHandler;
+import com.github.cocosoys.mc.soyshttpovermc.web.http.TrustedProxyPolicy;
 import com.github.cocosoys.mc.soyshttpovermc.web.proto.FrameProto;
 import com.github.cocosoys.mc.soyshttpovermc.web.upstream.UpgradeTunnel;
 import com.github.cocosoys.mc.soyshttpovermc.web.upstream.UpstreamRegistry;
@@ -59,6 +60,7 @@ public class StandaloneHttpServer {
     private final int maxBodyBytes;
     /** 上游转播路由表（WebSocket 升级隧道按前缀匹配）；为 null 时不启用 WS 隧道。 */
     private final UpstreamRegistry upstreamRegistry;
+    private final TrustedProxyPolicy trustedProxyPolicy;
 
     /**
      * 500 内部错误响应体（预编译常量；键序与 JsonWriter 输出一致：msg, code）。
@@ -85,6 +87,17 @@ public class StandaloneHttpServer {
                                 Supplier<SSLEngine> tlsEngineSupplier,
                                 int maxBodyBytes,
                                 UpstreamRegistry upstreamRegistry) {
+        this(plugin, handler, gateway, stats, host, port, tlsEngineSupplier, maxBodyBytes,
+                upstreamRegistry, TrustedProxyPolicy.disabled());
+    }
+
+    public StandaloneHttpServer(JavaPlugin plugin, HttpRequestHandler handler,
+                                GatewayFilter gateway, RequestStats stats,
+                                String host, int port,
+                                Supplier<SSLEngine> tlsEngineSupplier,
+                                int maxBodyBytes,
+                                UpstreamRegistry upstreamRegistry,
+                                TrustedProxyPolicy trustedProxyPolicy) {
         this.plugin = plugin;
         this.handler = handler;
         this.gateway = gateway;
@@ -94,6 +107,7 @@ public class StandaloneHttpServer {
         this.tlsEngineSupplier = tlsEngineSupplier;
         this.maxBodyBytes = Math.max(1024, maxBodyBytes);
         this.upstreamRegistry = upstreamRegistry;
+        this.trustedProxyPolicy = trustedProxyPolicy == null ? TrustedProxyPolicy.disabled() : trustedProxyPolicy;
     }
 
     /**
@@ -198,10 +212,9 @@ public class StandaloneHttpServer {
                     GatewayFilter.Outcome oc = gateway.filterDetailed(gctx);
                     PolicyResult res = oc.result;
                     if (!res.isAllow()) {
-                        String denyContentType = res.getHeaders().get("Content-Type");
-                        if (denyContentType == null) denyContentType = "application/json; charset=utf-8";
                         writeResponse(ctx, res.getStatusCode(), res.getBodyBytes(),
-                                denyContentType, true);
+                                res.getHeaders(), "application/json; charset=utf-8",
+                                HttpUtil.isKeepAlive(req));
                         return;
                     }
                 }
@@ -220,10 +233,9 @@ public class StandaloneHttpServer {
                 FrameProto.HttpResponseFrame resp = handler.handle(method, path, headers, body);
                 int statusCode = resp.getStatusCode();
                 byte[] respBody = resp.getBody().toByteArray();
-                String contentType = resp.getHeadersMap().get("Content-Type");
-                if (contentType == null) contentType = "application/octet-stream";
 
-                writeResponse(ctx, statusCode, respBody, contentType, true);
+                writeResponse(ctx, statusCode, respBody, resp.getHeadersMap(),
+                        "application/octet-stream", HttpUtil.isKeepAlive(req));
 
                 // 统计
                 if (stats != null) {
@@ -232,7 +244,7 @@ public class StandaloneHttpServer {
                 }
             } catch (Throwable t) {
                 log.warnT("log.server.standalone-request-error", "独立服务器处理请求异常: {0}", t);
-                writeResponse(ctx, 500, INTERNAL_ERROR_BODY,
+                writeResponse(ctx, 500, INTERNAL_ERROR_BODY, null,
                         "application/json; charset=utf-8", false);
             } finally {
                 ReferenceCountUtil.release(req);
@@ -301,30 +313,41 @@ public class StandaloneHttpServer {
         }
 
         private String getClientIp(ChannelHandlerContext ctx, Map<String, String> headers) {
-            // 优先使用 X-Forwarded-For（如果配置了信任代理）
-            String xff = headers.get("X-Forwarded-For");
-            if (xff != null && !xff.isEmpty()) {
-                int comma = xff.indexOf(',');
-                return comma > 0 ? xff.substring(0, comma).trim() : xff.trim();
-            }
+            String remoteIp = "0.0.0.0";
             if (ctx.channel().remoteAddress() instanceof InetSocketAddress) {
-                return ((InetSocketAddress) ctx.channel().remoteAddress()).getAddress().getHostAddress();
+                remoteIp = ((InetSocketAddress) ctx.channel().remoteAddress()).getAddress().getHostAddress();
             }
-            return "0.0.0.0";
+            return trustedProxyPolicy.resolveClientIp(remoteIp, headers);
         }
 
         private void writeResponse(ChannelHandlerContext ctx, int statusCode, byte[] body,
-                                   String contentType, boolean keepAlive) {
-            ByteBuf content = Unpooled.wrappedBuffer(body);
+                                   Map<String, String> headers, String defaultContentType,
+                                   boolean keepAlive) {
+            ByteBuf content = Unpooled.wrappedBuffer(body == null ? new byte[0] : body);
             FullHttpResponse resp = new DefaultFullHttpResponse(
                     HttpVersion.HTTP_1_1, HttpResponseStatus.valueOf(statusCode), content);
-            resp.headers().set(HttpHeaderNames.CONTENT_TYPE, contentType);
-            resp.headers().set(HttpHeaderNames.CONTENT_LENGTH, content.readableBytes());
-            if (keepAlive) {
-                resp.headers().set(HttpHeaderNames.CONNECTION, "keep-alive");
-            } else {
-                resp.headers().set(HttpHeaderNames.CONNECTION, "close");
+            boolean hasContentType = false;
+            if (headers != null) {
+                for (Map.Entry<String, String> e : headers.entrySet()) {
+                    String name = e.getKey();
+                    if (name == null || name.isEmpty() || e.getValue() == null) {
+                        continue;
+                    }
+                    if (HttpHeaderNames.CONTENT_LENGTH.toString().equalsIgnoreCase(name)
+                            || HttpHeaderNames.CONNECTION.toString().equalsIgnoreCase(name)) {
+                        continue;
+                    }
+                    resp.headers().set(name, e.getValue());
+                    if (HttpHeaderNames.CONTENT_TYPE.toString().equalsIgnoreCase(name)) {
+                        hasContentType = true;
+                    }
+                }
             }
+            if (!hasContentType) {
+                resp.headers().set(HttpHeaderNames.CONTENT_TYPE, defaultContentType);
+            }
+            resp.headers().set(HttpHeaderNames.CONTENT_LENGTH, content.readableBytes());
+            resp.headers().set(HttpHeaderNames.CONNECTION, keepAlive ? "keep-alive" : "close");
             ctx.writeAndFlush(resp);
             if (!keepAlive) {
                 ctx.close();

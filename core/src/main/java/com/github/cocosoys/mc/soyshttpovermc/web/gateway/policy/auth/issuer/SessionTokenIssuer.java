@@ -42,14 +42,16 @@ public class SessionTokenIssuer extends CredentialIssuer {
      */
     private volatile byte[] secret = new byte[0];
     /**
-     * 已注销令牌的 jti 黑名单（退出登录后即使 JWT 未过期也不可用；reload/重启清空）。
+     * 已注销令牌的 jti 黑名单（退出登录后即使 JWT 未过期也不可用）。
+     * 静态保存：/soyshttp reload 会重建颁发器实例，黑名单必须跨实例保留。
      * key=jti, value=撤销时间戳，用于过期清理（超过 2*ttl 后令牌必然已过期，可安全移除）。
      */
-    private final Map<String, Long> revoked = new ConcurrentHashMap<>();
+    private static final Map<String, Long> revoked = new ConcurrentHashMap<>();
     /**
      * 颁发登记表（subject → 签发记录；仅审计展示用，惰性清理过期记录）。
+     * 静态保存，避免 reload 后审计记录丢失。
      */
-    private final Map<String, List<IssuedRecord>> issued = new ConcurrentHashMap<>();
+    private static final Map<String, List<IssuedRecord>> issued = new ConcurrentHashMap<>();
     /**
      * 颁发计数：每 ISSUE_CLEANUP_INTERVAL 次颁发触发一次过期清理，避免登记表和黑名单无限增长。
      */
@@ -94,8 +96,7 @@ public class SessionTokenIssuer extends CredentialIssuer {
         cookieName = cfg.getString("cookie-name", "soys_session");
         ttlMillis = Math.max(1000L, cfg.getLong("ttl-seconds", 86400) * 1000L);
         clockSkewMillis = Math.max(0, cfg.getLong("clock-skew-seconds", 30) * 1000L);
-        revoked.clear(); // JWT 无状态：reload 不清空有效令牌；黑名单随重建清空（可接受）
-        issued.clear(); // 颁发登记随重建清空（新颁发器实例从头登记）
+        // JWT 无状态：reload 不清空黑名单/审计记录（静态共享，跨颁发器实例保留）
     }
 
     /**
@@ -164,11 +165,11 @@ public class SessionTokenIssuer extends CredentialIssuer {
     }
 
     /**
-     * 解析“记住我”凭证（验签 + 过期 + 黑名单）；无效返回 null。
+     * 解析“记住我”凭证（验签 + 过期 + 黑名单）；仅接受 {@code rm_} 前缀，无效返回 null。
      */
     public JwtCodec.Payload parseRememberToken(String token) {
         if (token == null || !token.startsWith("rm_")) return null;
-        return parseToken(token);
+        return parseTokenWithPrefix(token, "rm_");
     }
 
     /**
@@ -215,22 +216,30 @@ public class SessionTokenIssuer extends CredentialIssuer {
      */
     private JwtCodec.Payload parse(CredentialPresentation p) {
         String token = tokenOf(p);
-        return token == null ? null : parseToken(token);
+        return token == null ? null : parseSessionToken(token);
     }
 
     /**
-     * 解析令牌字符串（验签 + 过期[含时钟容差] + 黑名单）；无效返回 null。支持 st_（玩家）与 ak_（服主 admin）前缀。
+     * 解析会话/接口凭证：仅接受 {@code st_}（玩家会话）与 {@code ak_}（服主最高权限 key）。
+     * {@code rm_}（记住我设备凭证）必须走 {@link #parseRememberToken(String)}，不得当会话令牌使用。
      */
-    private JwtCodec.Payload parseToken(String token) {
+    private JwtCodec.Payload parseSessionToken(String token) {
         if (token == null) return null;
-        JwtCodec.Payload payload;
-        if (token.startsWith("ak_")) {
-            payload = JwtCodec.parse(secret, token, "ak_", clockSkewMillis);
-        } else if (token.startsWith("rm_")) {
-            payload = JwtCodec.parse(secret, token, "rm_", clockSkewMillis);
-        } else {
-            payload = JwtCodec.parse(secret, token, "st_", clockSkewMillis);
+        if (token.startsWith("st_")) {
+            return parseTokenWithPrefix(token, "st_");
         }
+        if (token.startsWith("ak_")) {
+            return parseTokenWithPrefix(token, "ak_");
+        }
+        return null;
+    }
+
+    /**
+     * 按明确用途前缀验签 + 过期 + 黑名单；前缀不匹配直接拒绝。
+     */
+    private JwtCodec.Payload parseTokenWithPrefix(String token, String prefix) {
+        if (token == null || prefix == null || !token.startsWith(prefix)) return null;
+        JwtCodec.Payload payload = JwtCodec.parse(secret, token, prefix, clockSkewMillis);
         if (payload == null) return null;
         if (payload.jti != null && isRevoked(payload.jti)) return null;
         return payload;
@@ -249,7 +258,8 @@ public class SessionTokenIssuer extends CredentialIssuer {
      * 是否为服主最高权限 key（adm 标记；无效/过期/已注销返回 false）。
      */
     public boolean isAdminToken(String token) {
-        JwtCodec.Payload payload = parseToken(token);
+        if (token == null || !token.startsWith("ak_")) return false;
+        JwtCodec.Payload payload = parseTokenWithPrefix(token, "ak_");
         return payload != null && payload.adm;
     }
 
@@ -282,7 +292,7 @@ public class SessionTokenIssuer extends CredentialIssuer {
      * 查询指定令牌对应的登录模式（无效/过期/已注销返回 null）。
      */
     public LoginMode modeOfToken(String token) {
-        JwtCodec.Payload payload = parseToken(token);
+        JwtCodec.Payload payload = parseSessionToken(token);
         if (payload == null || payload.mode == null) return null;
         try {
             return LoginMode.valueOf(payload.mode);
@@ -324,10 +334,10 @@ public class SessionTokenIssuer extends CredentialIssuer {
     }
 
     /**
-     * 按令牌字符串撤销会话（退出登录用）：jti 加入黑名单（本地 + 跨服存储）；撤销成功返回 true。
+     * 按令牌字符串撤销会话（退出登录用）：仅接受会话/服主 key 前缀；jti 加入黑名单（本地 + 跨服存储）；撤销成功返回 true。
      */
     public boolean revoke(String token) {
-        JwtCodec.Payload payload = parseToken(token);
+        JwtCodec.Payload payload = parseSessionToken(token);
         if (payload == null || payload.jti == null) return false;
         revoked.put(payload.jti, System.currentTimeMillis());
         markRevoked(payload.jti);
@@ -354,7 +364,7 @@ public class SessionTokenIssuer extends CredentialIssuer {
      * 查询令牌是否仍有效（供调试/门面展示）。
      */
     public boolean isValidToken(String token) {
-        return parseToken(token) != null;
+        return parseSessionToken(token) != null;
     }
 
     // ===== 颁发登记（审计，供 /soyshttp tokens 查询） =====

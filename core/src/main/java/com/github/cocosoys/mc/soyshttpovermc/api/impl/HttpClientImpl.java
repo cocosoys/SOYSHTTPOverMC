@@ -7,6 +7,7 @@ import com.github.cocosoys.mc.soyshttpovermc.exception.ExceptionBus;
 import com.github.cocosoys.mc.soyshttpovermc.exception.HttpClientException;
 import com.github.cocosoys.mc.soyshttpovermc.web.ApiRegistry;
 import com.github.cocosoys.mc.soyshttpovermc.web.HttpResponse;
+import com.github.cocosoys.mc.soyshttpovermc.web.http.RequestPaths;
 import org.bukkit.Bukkit;
 import org.bukkit.plugin.Plugin;
 
@@ -111,7 +112,11 @@ public class HttpClientImpl implements HttpClientApi {
     @Override
     public Object callLocalApi(String method, String path, Map<String, String> headers, byte[] body) {
         try {
-            return apiRegistry.dispatch(method, path,
+            String normalized = RequestPaths.normalize(path);
+            if (normalized == null) {
+                throw new IllegalArgumentException("invalid local api path");
+            }
+            return apiRegistry.dispatch(method, normalized,
                     headers == null ? Collections.<String, String>emptyMap() : headers, body);
         } catch (Exception ex) {
             throw ExceptionBus.fire(new HttpClientException("E_LOCAL", "exception.httpclient.local-call-fail", "本地回环调用失败({0} {1}): {2}", ex, method, path, ex.getMessage()));

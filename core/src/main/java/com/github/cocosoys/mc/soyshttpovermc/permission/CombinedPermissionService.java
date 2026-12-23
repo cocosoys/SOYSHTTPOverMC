@@ -72,14 +72,24 @@ public class CombinedPermissionService extends PlayerPermissionService {
 
     @Override
     public boolean hasPermission(CredentialPresentation credential, String permission) {
-        // 0. X-API-Key（静态 keys 认证通过）专用分支：key 值作为本地权限表主体判定。
-        //    命中→放行；查无→继续原链（若同时携带玩家凭证仍有机会通过，或逻辑）；
-        //    local 不可用→按 auth.yml api-key.local-fallback-all 开关决定全权限放行或拒绝。
-        String apiKey = credential == null ? null : credential.getApiKey();
-        if (apiKey != null && !apiKey.isEmpty()
-                && gateway.getAuthPolicy() != null && gateway.getAuthPolicy().isValidKey(apiKey)) {
-            if (checkApiKeyPermission(apiKey, permission)) {
-                return true;
+        // 0. 本地 API Key 专用分支：与 AuthUtils.resolveCredential 支持的三种传入方式一致，
+        //    X-API-Key 头 / Authorization: Bearer / Basic 用户名均可作为 API Key 主体判定。
+        //    一旦确认是有效本地 API Key，其权限结果即最终结果（避免有效 key 无权时回退到同请求里的玩家凭证）。
+        if (credential != null && gateway.getAuthPolicy() != null) {
+            String[] candidates = new String[]{
+                    credential.getApiKey(), credential.getBearer(), credential.getBasicUser()
+            };
+            boolean validApiKey = false;
+            for (String candidate : candidates) {
+                if (candidate == null || candidate.isEmpty()) continue;
+                if (!gateway.getAuthPolicy().isValidKey(candidate)) continue;
+                validApiKey = true;
+                if (checkApiKeyPermission(candidate, permission)) {
+                    return true;
+                }
+            }
+            if (validApiKey) {
+                return false;
             }
         }
 

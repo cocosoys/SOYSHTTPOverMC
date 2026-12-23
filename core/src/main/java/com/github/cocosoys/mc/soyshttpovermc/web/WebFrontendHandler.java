@@ -6,6 +6,7 @@ import com.github.cocosoys.mc.soyshttpovermc.util.AjaxResult;
 import com.github.cocosoys.mc.soyshttpovermc.util.ApiResponse;
 import com.github.cocosoys.mc.soyshttpovermc.permission.CombinedPermissionService;
 import com.github.cocosoys.mc.soyshttpovermc.util.HttpFrames;
+import com.github.cocosoys.mc.soyshttpovermc.web.http.RequestPaths;
 import com.github.cocosoys.mc.soyshttpovermc.web.gateway.policy.auth.issuer.CredentialPresentation;
 import com.github.cocosoys.mc.soyshttpovermc.web.gateway.policy.auth.util.AuthUtils;
 import com.github.cocosoys.mc.soyshttpovermc.web.contract.ContractInjector;
@@ -136,7 +137,10 @@ public class WebFrontendHandler {
      */
     public FrameProto.HttpResponseFrame handle(String method, String path, Map<String, String> headers, byte[] body) {
         String m = method == null ? "" : method.toUpperCase();
-        String rawPath = decode(path);
+        String rawPath = RequestPaths.normalize(path);
+        if (rawPath == null) {
+            return HttpFrames.jsonError(400, "Bad Request: invalid path");
+        }
 
         // CORS：预检请求短路（204 + CORS 头），普通命中请求响应附加 CORS 头
         CorsRegistry.CorsEntry cors = corsRegistry == null ? null : corsRegistry.match(stripQuery(rawPath));
@@ -400,7 +404,8 @@ public class WebFrontendHandler {
                                                         List<String> registeredPerms) {
         // 登录页 / 权限提示页自身永不拦截（避免 302 死循环，如全局规则 * 命中自身）
         if (cleanPath == null || cleanPath.equals("/perm-denied.html")
-                || cleanPath.startsWith("/login") || cleanPath.equals("/login.html")) {
+                || cleanPath.equals("/login") || cleanPath.equals("/login.html")
+                || cleanPath.startsWith("/login/")) {
             return null;
         }
         PagePermissionChecker checker = pagePermissionChecker == null ? null : pagePermissionChecker.get();
@@ -584,8 +589,7 @@ public class WebFrontendHandler {
         if (webRoot != null) {
             File f = new File(webRoot, "favicon.ico");
             try {
-                if (f.getCanonicalPath().startsWith(webRootCanonical)
-                        && f.isFile() && f.length() <= 16L * 1024 * 1024) {
+                if (isUnderWebRoot(f) && f.isFile() && f.length() <= 16L * 1024 * 1024) {
                     return readFile(f);
                 }
             } catch (Exception ignored) {
@@ -619,7 +623,7 @@ public class WebFrontendHandler {
             if (webRoot != null) {
                 File f = new File(webRoot, c);
                 try {
-                    if (f.getCanonicalPath().startsWith(webRootCanonical) && f.isFile()) {
+                    if (isUnderWebRoot(f) && f.isFile()) {
                         if (largeFileMaxBytes > 0 && f.length() > largeFileMaxBytes) {
                             log.warnT("log.web.static-oversize", "静态资源超过大文件上限，拒绝加载: /{0} size={1} limit={2}",
                                     c, f.length(), largeFileMaxBytes);
@@ -776,12 +780,15 @@ public class WebFrontendHandler {
         return q >= 0 ? p.substring(0, q) : p;
     }
 
-    private static String decode(String p) {
-        if (p == null) return "/";
-        try {
-            return java.net.URLDecoder.decode(p, "UTF-8");
-        } catch (Exception e) {
-            return p;
-        }
+    /**
+     * 文件是否位于 webRoot 内（canonical 路径 + 分隔符边界，防 /webroot2 前缀误判）。
+     */
+    private boolean isUnderWebRoot(File f) throws IOException {
+        if (webRootCanonical == null) return false;
+        String canonical = f.getCanonicalPath();
+        if (canonical.equals(webRootCanonical)) return true;
+        String prefix = webRootCanonical.endsWith(File.separator)
+                ? webRootCanonical : webRootCanonical + File.separator;
+        return canonical.startsWith(prefix);
     }
 }

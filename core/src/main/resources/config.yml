@@ -80,10 +80,13 @@ mc:
   # 不改变 HTTP 后端连接本服的地址。
   public-host: ""
   public-port: 0
-  # 是否信任前置代理（SOYSHTTPOverMC 的 BungeeCord 代理模块）注入的 X-Forwarded-For，
-  # 以恢复真实访客 IP（用于限流/白名单/审计）。本插件代理模块在反向代理时会注入该头；
-  # 仅当后端确在可信代理之后时保持 true。若后端可被客户端直连（未经代理），建议设 false 防伪造。
-  trust-proxy: true
+  # 是否信任前置代理注入的 X-Forwarded-For（默认 false，防客户端伪造真实 IP）。
+  # 启用时必须同时配置 trusted-proxies（CIDR 列表）；仅当直连对端地址命中列表时，
+  # 才从 X-Forwarded-For 右侧回溯取第一个非可信地址作为访客 IP。
+  trust-proxy: false
+  # 可信代理地址/网段（IPv4/IPv6 CIDR，如 127.0.0.1/32、10.0.0.0/8、::1/128）。
+  # trust-proxy: true 且列表为空/全部无效时，X-Forwarded-For 会被忽略。
+  trusted-proxies: []
 
 
 # ============================================================================

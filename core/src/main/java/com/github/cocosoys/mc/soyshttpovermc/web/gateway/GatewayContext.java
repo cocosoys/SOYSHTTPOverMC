@@ -1,5 +1,7 @@
 package com.github.cocosoys.mc.soyshttpovermc.web.gateway;
 
+import com.github.cocosoys.mc.soyshttpovermc.web.http.RequestPaths;
+
 import java.util.Collections;
 import java.util.Map;
 
@@ -34,7 +36,8 @@ public class GatewayContext {
     public GatewayContext(String method, String path, Map<String, String> headers,
                           String socketIp, boolean tls, Credential credential, String rawPath) {
         this.method = method == null ? "" : method;
-        this.path = path == null ? "/" : path;
+        String normalized = path == null ? "/" : RequestPaths.normalize(path);
+        this.path = normalized == null ? (path == null ? "/" : path) : normalized;
         this.rawPath = rawPath == null ? this.path : rawPath;
         this.headers = headers == null ? Collections.<String, String>emptyMap() : headers;
         this.socketIp = socketIp == null ? "0.0.0.0" : socketIp;

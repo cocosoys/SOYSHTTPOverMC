@@ -229,7 +229,10 @@ public class AuthLoginBridge {
      * 消费一次性票据并返回完整行（含 redirectUrl，跨域名 SSO callback 用）。
      * 校验存在/未消费/未过期后置 consumedAt；无效 → null。
      */
-    public SoysSsoTicket consumeTicketRow(String ticket) {
+    public synchronized SoysSsoTicket consumeTicketRow(String ticket) {
+        if (ticket == null || ticket.isEmpty()) {
+            return null;
+        }
         SoysSsoTicket row = findTicket(ticket);
         if (row == null) {
             return null;
@@ -237,7 +240,10 @@ public class AuthLoginBridge {
         row.setConsumedAt(System.currentTimeMillis());
         row.setUpdateTime(new Date());
         try {
-            DATA.updateById(row);
+            if (!DATA.updateById(row)) {
+                log.warnT("log.auth.ticket-consume-fail", "SSO 票据消费落库失败: {0}", "updateById=false");
+                return null;
+            }
         } catch (Exception ex) {
             log.warnT("log.auth.ticket-consume-fail", "SSO 票据消费落库失败: {0}", ex.getMessage());
             return null;
@@ -304,6 +310,15 @@ public class AuthLoginBridge {
         String canonical = PlayerNames.canonical(player);
         if (canonical == null) return;
         playerTokens.put(canonical, token);
+    }
+
+    /**
+     * 注销时清理该玩家缓存的会话令牌，避免后续免密登录/票据流程复用已撤销令牌。
+     */
+    public void clearPlayerToken(String player) {
+        String canonical = PlayerNames.canonical(player);
+        if (canonical == null) return;
+        playerTokens.remove(canonical);
     }
 
     /**
@@ -519,18 +534,53 @@ public class AuthLoginBridge {
 
     /**
      * 校验 SSO 回跳目标 URL 的 origin 是否在白名单内（防开放跳转）。
-     * 同源相对路径（不以 scheme:// 开头）视为本服内部跳转，放行。
+     * 仅允许站内根相对路径（/ 开头且不是 protocol-relative //）或白名单内的 http/https 绝对地址；
+     * 拒绝 //evil.com、反斜杠路径、用户信息、其他 scheme（javascript: 等）。
      */
     public boolean isSsoTargetAllowed(String targetUrl) {
         if (targetUrl == null || targetUrl.isEmpty()) return false;
-        // 相对路径（站内回跳）直接放行
-        if (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://")) return true;
-        int slash = targetUrl.indexOf('/', targetUrl.indexOf("://") + 3);
-        String origin = slash < 0 ? targetUrl : targetUrl.substring(0, slash);
-        String o = origin.endsWith("/") ? origin.substring(0, origin.length() - 1) : origin;
+        if (!targetUrl.equals(targetUrl.trim())) return false;
+        for (int i = 0; i < targetUrl.length(); i++) {
+            char c = targetUrl.charAt(i);
+            if (c == '\r' || c == '\n' || c == '\0') return false;
+        }
+        try {
+            java.net.URI uri = new java.net.URI(targetUrl);
+            if (uri.getRawUserInfo() != null) return false;
+            if (uri.isAbsolute()) {
+                String scheme = uri.getScheme();
+                String host = uri.getHost();
+                if (scheme == null || host == null || host.isEmpty()) return false;
+                if (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme)) return false;
+                return isSsoOriginAllowed(scheme, host, uri.getPort());
+            }
+            if (uri.getRawAuthority() != null) return false; // //evil.com 等
+            if (targetUrl.startsWith("//") || targetUrl.indexOf('\\') >= 0) return false;
+            // 其余为同源相对路径（如 /admin、login.html），不含 scheme/authority/反斜杠
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private boolean isSsoOriginAllowed(String scheme, String host, int port) {
+        int targetPort = port < 0 ? ("https".equalsIgnoreCase(scheme) ? 443 : 80) : port;
         for (String allow : ssoAllowedOrigins) {
-            String a = allow.endsWith("/") ? allow.substring(0, allow.length() - 1) : allow;
-            if (a.equalsIgnoreCase(o)) return true;
+            if (allow == null || allow.trim().isEmpty()) continue;
+            try {
+                java.net.URI a = new java.net.URI(allow.trim());
+                String aScheme = a.getScheme();
+                String aHost = a.getHost();
+                if (aScheme == null || aHost == null) continue;
+                if (!"http".equalsIgnoreCase(aScheme) && !"https".equalsIgnoreCase(aScheme)) continue;
+                int aPort = a.getPort() < 0 ? ("https".equalsIgnoreCase(aScheme) ? 443 : 80) : a.getPort();
+                if (aScheme.equalsIgnoreCase(scheme)
+                        && aHost.equalsIgnoreCase(host)
+                        && aPort == targetPort) {
+                    return true;
+                }
+            } catch (Exception ignored) {
+            }
         }
         return false;
     }
@@ -948,7 +998,13 @@ public class AuthLoginBridge {
      * 退出登录：按请求携带的凭证撤销会话令牌。
      */
     public boolean logout(CredentialPresentation p) {
-        return p != null && issuer.revoke(p);
+        if (p == null) return false;
+        String subject = subjectOf(p);
+        boolean ok = issuer.revoke(p);
+        if (ok && subject != null) {
+            clearPlayerToken(subject);
+        }
+        return ok;
     }
 
     /**
@@ -1017,7 +1073,8 @@ public class AuthLoginBridge {
      * POST /api/auth/issue：校验 AuthMe 密码，验证通过下发会话 Cookie（JSON 成功体 + Set-Cookie）。
      */
     public ApiResponse issue(String ticket, String password) {
-        String player = consumeTicket(ticket);
+        // 先校验票据（不消费）与密码，验证通过后再原子消费，避免密码输错/缺少登录插件时烧掉一次性票据
+        String player = peekTicket(ticket);
         if (player == null) {
             return ApiResponse.jsonErrorT(400, "ajax.auth.login-ticket-used", "登录票据无效或已使用，请重新登录游戏以获取新的网页登录链接");
         }
@@ -1033,8 +1090,13 @@ public class AuthLoginBridge {
         if (!ok) {
             return ApiResponse.jsonErrorT(401, "ajax.auth.bad-credentials", "账号或密码错误（AuthMe 校验失败，或服务器未安装 AuthMe，或禁止离线登录）");
         }
+        SoysSsoTicket consumed = consumeTicketRow(ticket);
+        if (consumed == null || consumed.getSubject() == null || !player.equals(consumed.getSubject())) {
+            return ApiResponse.jsonErrorT(400, "ajax.auth.login-ticket-used", "登录票据无效或已使用，请重新登录游戏以获取新的网页登录链接");
+        }
+        player = consumed.getSubject();
         String token = playerTokens.get(player);
-        if (token == null) {
+        if (token == null || !issuer.isValidToken(token)) {
             // 兜底：理论上 LoginEvent 已签发；此处重新签发以确保可用
             token = issuer.issueToken(player, LoginMode.ONLINE);
             playerTokens.put(player, token);

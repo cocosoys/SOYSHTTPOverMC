@@ -135,6 +135,9 @@ public class AuthServiceImpl implements IAuthService {
         if (!bridge.logout(credential)) {
             return AjaxResult.unauthorizedT("ajax.auth.not-logged-in", "未登录或凭证无效");
         }
+        if (player != null) {
+            bridge.clearPlayerToken(player);
+        }
         return AjaxResult.successT("ajax.auth.logout-success", "已退出登录");
     }
 

@@ -11,6 +11,7 @@ import com.github.cocosoys.mc.soyshttpovermc.web.gateway.GatewayContext;
 import com.github.cocosoys.mc.soyshttpovermc.web.gateway.GatewayFilter;
 import com.github.cocosoys.mc.soyshttpovermc.web.gateway.PolicyResult;
 import com.github.cocosoys.mc.soyshttpovermc.web.http.HttpRequestHandler;
+import com.github.cocosoys.mc.soyshttpovermc.web.http.TrustedProxyPolicy;
 import com.github.cocosoys.mc.soyshttpovermc.web.proto.FrameProto;
 import com.github.cocosoys.mc.soyshttpovermc.web.upstream.UpgradeContext;
 import com.github.cocosoys.mc.soyshttpovermc.web.upstream.UpgradeTunnel;
@@ -122,9 +123,10 @@ public class SocketSniffer {
      */
     private volatile Supplier<SSLEngine> tlsEngineSupplier;
     /**
-     * 是否信任前置代理注入的 X-Forwarded-For（仅当本服确在可信代理之后时开启，避免客户端伪造）。
+     * 是否信任前置代理注入的 X-Forwarded-For（由 TrustedProxyPolicy 控制：开关 + 可信代理 CIDR）。
      */
     private final boolean trustProxy;
+    private final TrustedProxyPolicy trustedProxyPolicy;
 
     /**
      * 有界线程池（秒杀防护）：并发数 = {@code sniffer.http-concurrency}（默认 4），
@@ -158,6 +160,16 @@ public class SocketSniffer {
                          int maxBodyBytes, RequestStats stats,
                          GatewayFilter gateway, Supplier<SSLEngine> tlsEngineSupplier,
                          boolean trustProxy, int concurrency, int queueSize, int keepAliveIdleSeconds) {
+        this(plugin, handler, ready, maxBodyBytes, stats, gateway, tlsEngineSupplier,
+                TrustedProxyPolicy.of(trustProxy, java.util.Collections.<String>emptyList()),
+                concurrency, queueSize, keepAliveIdleSeconds);
+    }
+
+    public SocketSniffer(JavaPlugin plugin, HttpRequestHandler handler, BooleanSupplier ready,
+                         int maxBodyBytes, RequestStats stats,
+                         GatewayFilter gateway, Supplier<SSLEngine> tlsEngineSupplier,
+                         TrustedProxyPolicy trustedProxyPolicy,
+                         int concurrency, int queueSize, int keepAliveIdleSeconds) {
         this.plugin = plugin;
         this.handler = handler;
         this.ready = ready;
@@ -183,7 +195,8 @@ public class SocketSniffer {
         this.stats = stats;
         this.gateway = gateway;
         this.tlsEngineSupplier = tlsEngineSupplier;
-        this.trustProxy = trustProxy;
+        this.trustedProxyPolicy = trustedProxyPolicy == null ? TrustedProxyPolicy.disabled() : trustedProxyPolicy;
+        this.trustProxy = this.trustedProxyPolicy.isEnabled();
     }
 
     /**
@@ -821,17 +834,10 @@ public class SocketSniffer {
     }
 
     /**
-     * TCP socket 上的客户端源 IP；trust-proxy 时优先取 X-Forwarded-For 首个 IP（真实访客 IP）。
+     * TCP socket 上的客户端源 IP；仅当直连对端命中可信代理 CIDR 时才解析 X-Forwarded-For。
      */
     private String clientIp(ChannelHandlerContext ctx, Map<String, String> headers) {
-        if (trustProxy && headers != null) {
-            String xff = headers.get("X-Forwarded-For");
-            if (xff != null && !xff.isEmpty()) {
-                String first = xff.split(",")[0].trim();
-                if (!first.isEmpty()) return first;
-            }
-        }
-        return socketIp(ctx);
+        return trustedProxyPolicy.resolveClientIp(socketIp(ctx), headers);
     }
 
     private static String socketIp(ChannelHandlerContext ctx) {
