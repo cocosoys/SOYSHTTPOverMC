@@ -42,7 +42,8 @@ com.github.cocosoys.mc.soyshttpovermc.adapter
 ├── compat/                 # 版本中立兼容工具（编译到最低版本，差异全反射）
 │   ├── BukkitCompat        # getOnlinePlayers 等跨版本 API 反射双通道
 │   ├── ChatCompat          # 可点击消息：有 Spigot API 用之，否则纯文本降级
-│   └── PlayerIdentity      # 玩家身份键：1.6=name，1.7.10+=UUID 优先（反射）
+│   ├── PlayerIdentity      # 玩家身份键：1.6=name，1.7.10+=UUID 优先（反射）
+│   └── NettyNmsConnectionLocator # 1.16+ 高版本公共定位器：按类型扫描 ServerConnection/Listener 与监听 ChannelFuture 列表
 └── spi/                    # 版本模块必须/可实现的 SPI 契约
     ├── AdapterActivator    # 统一激活入口（id / supports / activate / deactivate）
     ├── SocketSnifferAdapter# 嗅探器版本桥（supported / locateListenerChannels）
