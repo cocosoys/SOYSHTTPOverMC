@@ -5,6 +5,8 @@ import com.github.cocosoys.mc.soyshttpovermc.web.WebFrontendHandler;
 import com.github.cocosoys.mc.soyshttpovermc.web.http.AbstractHttpRequestHandler;
 import com.github.cocosoys.mc.soyshttpovermc.web.proto.FrameProto;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.*;
 
@@ -20,6 +22,7 @@ public class MemoryQueueRequestHandler extends AbstractHttpRequestHandler {
 
     private final ArrayBlockingQueue<Task> queue;
     private final ExecutorService workers;
+    private final Object lifecycleLock = new Object();
     private volatile boolean running = true;
 
     private static class Task {
@@ -60,6 +63,10 @@ public class MemoryQueueRequestHandler extends AbstractHttpRequestHandler {
         while (running && !Thread.currentThread().isInterrupted()) {
             try {
                 Task task = queue.take();
+                if (!running) {
+                    task.future.completeExceptionally(new RejectedExecutionException("HTTP memory queue shutdown"));
+                    break;
+                }
                 try {
                     FrameProto.HttpResponseFrame resp = web.handle(task.method, task.path, task.headers, task.body);
                     task.future.complete(resp);
@@ -79,8 +86,13 @@ public class MemoryQueueRequestHandler extends AbstractHttpRequestHandler {
             throws Exception {
         CompletableFuture<FrameProto.HttpResponseFrame> future = new CompletableFuture<>();
         Task task = new Task(method, path, headers, body, future);
-        if (!queue.offer(task)) {
-            return HttpFrames.jsonError(503, "Service Unavailable (queue full)");
+        synchronized (lifecycleLock) {
+            if (!running) {
+                return HttpFrames.jsonError(503, "Service Unavailable (shutting down)");
+            }
+            if (!queue.offer(task)) {
+                return HttpFrames.jsonError(503, "Service Unavailable (queue full)");
+            }
         }
         try {
             return future.get();
@@ -88,14 +100,32 @@ public class MemoryQueueRequestHandler extends AbstractHttpRequestHandler {
             Thread.currentThread().interrupt();
             throw e;
         } catch (ExecutionException e) {
-            throw (Exception) e.getCause();
+            if (e.getCause() instanceof RejectedExecutionException) {
+                return HttpFrames.jsonError(503, "Service Unavailable (shutting down)");
+            }
+            throw unwrapExecutionException(e);
         }
     }
 
     @Override
     public void shutdown() {
-        running = false;
+        List<Task> pending;
+        synchronized (lifecycleLock) {
+            if (!running) {
+                return;
+            }
+            running = false;
+            pending = new ArrayList<>(queue.size());
+            queue.drainTo(pending);
+        }
         workers.shutdownNow();
+        if (!pending.isEmpty()) {
+            RejectedExecutionException rejected =
+                    new RejectedExecutionException("HTTP memory queue shutdown");
+            for (Task task : pending) {
+                task.future.completeExceptionally(rejected);
+            }
+        }
     }
 
     @Override

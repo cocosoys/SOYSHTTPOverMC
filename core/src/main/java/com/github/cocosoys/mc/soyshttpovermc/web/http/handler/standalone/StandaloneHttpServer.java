@@ -32,6 +32,12 @@ import javax.net.ssl.SSLEngine;
 import java.net.InetSocketAddress;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 /**
@@ -61,17 +67,26 @@ public class StandaloneHttpServer {
     /** 上游转播路由表（WebSocket 升级隧道按前缀匹配）；为 null 时不启用 WS 隧道。 */
     private final UpstreamRegistry upstreamRegistry;
     private final TrustedProxyPolicy trustedProxyPolicy;
+    private final int workerThreads;
+    private final int requestQueueCapacity;
+
+    private static final int DEFAULT_WORKER_THREADS = 4;
+    private static final int DEFAULT_REQUEST_QUEUE_CAPACITY = 64;
 
     /**
      * 500 内部错误响应体（预编译常量；键序与 JsonWriter 输出一致：msg, code）。
      */
     private static final byte[] INTERNAL_ERROR_BODY =
             "{\"msg\":\"Internal Server Error\",\"code\":500}".getBytes(CharsetUtil.UTF_8);
+    private static final byte[] SERVICE_UNAVAILABLE_BODY =
+            "{\"msg\":\"Service Unavailable (standalone worker pool full)\",\"code\":503}"
+                    .getBytes(CharsetUtil.UTF_8);
 
     private EventLoopGroup bossGroup;
     private EventLoopGroup workerGroup;
     private Channel serverChannel;
     private volatile boolean running = false;
+    private volatile ThreadPoolExecutor requestPool;
 
     public StandaloneHttpServer(JavaPlugin plugin, HttpRequestHandler handler,
                                 GatewayFilter gateway, RequestStats stats,
@@ -98,6 +113,18 @@ public class StandaloneHttpServer {
                                 int maxBodyBytes,
                                 UpstreamRegistry upstreamRegistry,
                                 TrustedProxyPolicy trustedProxyPolicy) {
+        this(plugin, handler, gateway, stats, host, port, tlsEngineSupplier, maxBodyBytes,
+                upstreamRegistry, trustedProxyPolicy, DEFAULT_WORKER_THREADS, DEFAULT_REQUEST_QUEUE_CAPACITY);
+    }
+
+    public StandaloneHttpServer(JavaPlugin plugin, HttpRequestHandler handler,
+                                GatewayFilter gateway, RequestStats stats,
+                                String host, int port,
+                                Supplier<SSLEngine> tlsEngineSupplier,
+                                int maxBodyBytes,
+                                UpstreamRegistry upstreamRegistry,
+                                TrustedProxyPolicy trustedProxyPolicy,
+                                int workerThreads, int requestQueueCapacity) {
         this.plugin = plugin;
         this.handler = handler;
         this.gateway = gateway;
@@ -108,6 +135,8 @@ public class StandaloneHttpServer {
         this.maxBodyBytes = Math.max(1024, maxBodyBytes);
         this.upstreamRegistry = upstreamRegistry;
         this.trustedProxyPolicy = trustedProxyPolicy == null ? TrustedProxyPolicy.disabled() : trustedProxyPolicy;
+        this.workerThreads = Math.max(1, workerThreads);
+        this.requestQueueCapacity = Math.max(1, requestQueueCapacity);
     }
 
     /**
@@ -117,6 +146,16 @@ public class StandaloneHttpServer {
         if (running) return;
         bossGroup = new NioEventLoopGroup(1);
         workerGroup = new NioEventLoopGroup(2);
+        final AtomicInteger workerSeq = new AtomicInteger(1);
+        ThreadFactory workerFactory = r -> {
+            Thread t = new Thread(r, "SOYSHTTP-Standalone-Worker-" + workerSeq.getAndIncrement());
+            t.setDaemon(true);
+            return t;
+        };
+        requestPool = new ThreadPoolExecutor(
+                workerThreads, workerThreads, 0L, TimeUnit.MILLISECONDS,
+                new ArrayBlockingQueue<Runnable>(requestQueueCapacity),
+                workerFactory, new ThreadPoolExecutor.AbortPolicy());
         try {
             ServerBootstrap b = new ServerBootstrap();
             b.group(bossGroup, workerGroup)
@@ -163,6 +202,19 @@ public class StandaloneHttpServer {
                 Thread.currentThread().interrupt();
             }
             serverChannel = null;
+        }
+        ThreadPoolExecutor pool = requestPool;
+        requestPool = null;
+        if (pool != null) {
+            pool.shutdownNow();
+            try {
+                if (!pool.awaitTermination(2, TimeUnit.SECONDS)) {
+                    pool.shutdownNow();
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                pool.shutdownNow();
+            }
         }
         if (bossGroup != null) {
             bossGroup.shutdownGracefully();
@@ -229,18 +281,25 @@ public class StandaloneHttpServer {
                     }
                 }
 
-                // 业务处理
-                FrameProto.HttpResponseFrame resp = handler.handle(method, path, headers, body);
-                int statusCode = resp.getStatusCode();
-                byte[] respBody = resp.getBody().toByteArray();
-
-                writeResponse(ctx, statusCode, respBody, resp.getHeadersMap(),
-                        "application/octet-stream", HttpUtil.isKeepAlive(req));
-
-                // 统计
-                if (stats != null) {
-                    long elapsedUs = (System.nanoTime() - t0) / 1000;
-                    stats.recordRequest(method, path, statusCode, elapsedUs);
+                // 业务处理：提交到独立有界工作池，避免在 Netty IO 线程同步执行 handler.handle()
+                if (!ctx.channel().isActive()) {
+                    return;
+                }
+                ThreadPoolExecutor pool = requestPool;
+                if (pool == null || pool.isShutdown()) {
+                    writeResponse(ctx, 503, SERVICE_UNAVAILABLE_BODY, null,
+                            "application/json; charset=utf-8", false);
+                    return;
+                }
+                boolean keepAlive = HttpUtil.isKeepAlive(req);
+                ctx.channel().config().setAutoRead(false);
+                try {
+                    pool.execute(() -> processRequest(ctx, method, path, headers, body, keepAlive, t0));
+                } catch (RejectedExecutionException e) {
+                    log.warnT("log.server.standalone-concurrency-limit",
+                            "独立服务器工作池已满，拒绝新请求: {0} {1}", method, path);
+                    writeResponse(ctx, 503, SERVICE_UNAVAILABLE_BODY, null,
+                            "application/json; charset=utf-8", false);
                 }
             } catch (Throwable t) {
                 log.warnT(t, "log.server.standalone-request-error", "独立服务器处理请求异常: {0}", t);
@@ -248,6 +307,36 @@ public class StandaloneHttpServer {
                         "application/json; charset=utf-8", false);
             } finally {
                 ReferenceCountUtil.release(req);
+            }
+        }
+
+        private void processRequest(ChannelHandlerContext ctx, String method, String path,
+                                    Map<String, String> headers, byte[] body,
+                                    boolean keepAlive, long t0) {
+            if (!ctx.channel().isActive()) {
+                return;
+            }
+            try {
+                FrameProto.HttpResponseFrame resp = handler.handle(method, path, headers, body);
+                int statusCode = resp.getStatusCode();
+                byte[] respBody = resp.getBody().toByteArray();
+                if (!ctx.channel().isActive()) {
+                    return;
+                }
+                writeResponse(ctx, statusCode, respBody, resp.getHeadersMap(),
+                        "application/octet-stream", keepAlive);
+                if (stats != null) {
+                    long elapsedUs = (System.nanoTime() - t0) / 1000;
+                    stats.recordRequest(method, path, statusCode, elapsedUs);
+                }
+            } catch (Throwable t) {
+                log.warnT(t, "log.server.standalone-request-error", "独立服务器处理请求异常: {0}", t);
+                if (ctx.channel().isActive()) {
+                    writeResponse(ctx, 500, INTERNAL_ERROR_BODY, null,
+                            "application/json; charset=utf-8", false);
+                } else {
+                    ctx.close();
+                }
             }
         }
 
@@ -323,6 +412,9 @@ public class StandaloneHttpServer {
         private void writeResponse(ChannelHandlerContext ctx, int statusCode, byte[] body,
                                    Map<String, String> headers, String defaultContentType,
                                    boolean keepAlive) {
+            if (!ctx.channel().isActive()) {
+                return;
+            }
             ByteBuf content = Unpooled.wrappedBuffer(body == null ? new byte[0] : body);
             FullHttpResponse resp = new DefaultFullHttpResponse(
                     HttpVersion.HTTP_1_1, HttpResponseStatus.valueOf(statusCode), content);
@@ -348,9 +440,21 @@ public class StandaloneHttpServer {
             }
             resp.headers().set(HttpHeaderNames.CONTENT_LENGTH, content.readableBytes());
             resp.headers().set(HttpHeaderNames.CONNECTION, keepAlive ? "keep-alive" : "close");
-            ctx.writeAndFlush(resp);
+            ChannelFuture future = ctx.writeAndFlush(resp);
             if (!keepAlive) {
-                ctx.close();
+                future.addListener(ChannelFutureListener.CLOSE);
+            } else {
+                future.addListener(f -> {
+                    if (f.isSuccess() && ctx.channel().isActive()) {
+                        // 异步业务处理期间暂停了 autoRead，写出完成后恢复读取同连接的下一请求
+                        if (!ctx.channel().config().isAutoRead()) {
+                            ctx.channel().config().setAutoRead(true);
+                            ctx.read();
+                        }
+                    } else {
+                        ctx.close();
+                    }
+                });
             }
         }
     }

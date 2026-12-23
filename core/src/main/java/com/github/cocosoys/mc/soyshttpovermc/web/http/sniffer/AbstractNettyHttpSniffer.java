@@ -600,6 +600,9 @@ public abstract class AbstractNettyHttpSniffer {
     // ===== HTTP 处理（worker 线程） =====
 
     private void handleHttp(Object ctx, SnifferState st, HttpByteProtocol.ParsedRequest p, boolean tls) {
+        if (!isChannelActive(ctx)) {
+            return;
+        }
         long t0 = System.nanoTime();
         int code = 200;
         final String ip = clientIp(ctx, p.headers);
@@ -637,19 +640,34 @@ public abstract class AbstractNettyHttpSniffer {
             if (upstreams != null && UpgradeTunnel.isWebSocketUpgrade(p.headers)) {
                 UpstreamRegistry.Route route = upstreams.match(p.path);
                 if (route != null && route.getTarget().isWebsocket()) {
+                    if (!isChannelActive(ctx)) {
+                        code = 499;
+                        return;
+                    }
                     WsTunnelMeta meta = new WsTunnelMeta(tls, p.method, p.path, ip, p.headers,
                             route.getTarget(), route.getPrefix(), NAME_SNIFFER);
                     AdapterClientBridge clientBridge = new AdapterClientBridge(ctx, st, tls);
                     WsTunnel tunnel = WsTunnel.start(meta, clientBridge);
                     st.mode = MODE_WS;
                     st.wsTunnel = tunnel;
+                    if (!isChannelActive(ctx)) {
+                        // 提交任务到 start 之间客户端已断开：channelInactive 可能错过 wsTunnel 赋值
+                        tunnel.onClientInactive();
+                    }
                     code = 101;
                     return;
                 }
             }
 
+            if (!isChannelActive(ctx)) {
+                code = 499;
+                return;
+            }
             FrameProto.HttpResponseFrame resp = handler.handle(p.method, p.path, p.headers, p.body);
             code = resp.getStatusCode();
+            if (!isChannelActive(ctx)) {
+                return;
+            }
             byte[] body = resp.getBody().toByteArray();
             String contentType = resp.getHeadersMap().get("Content-Type");
             if (contentType == null) {
@@ -707,10 +725,10 @@ public abstract class AbstractNettyHttpSniffer {
             System.arraycopy(head, 0, out, 0, head.length);
             System.arraycopy(body, 0, out, head.length, body.length);
             writeResponse(ctx, st, out, tls, keepAlive);
-        } catch (Exception e) {
+        } catch (Throwable e) {
             code = 502;
             log.warnT(e, "log.adapter." + logTag().replace(".", "") + ".tunnel-failed",
-                    "[adapter/{0}] 隧道转换失败", logTag(), e);
+                    "[adapter/{0}] 隧道转换失败: {1} {2}", logTag(), String.valueOf(e), e);
             writeRaw(ctx, st, "HTTP-Over-MC tunnel error: "
                     + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()), 502, tls);
         } finally {
@@ -723,6 +741,10 @@ public abstract class AbstractNettyHttpSniffer {
 
     private void writeResponse(Object ctx, SnifferState st, byte[] bytes, boolean tls, boolean keepAlive) {
         try {
+            if (!isChannelActive(ctx)) {
+                closeChannel(ctx);
+                return;
+            }
             Object out = findMethod(C_UNPOOLED, "wrappedBuffer", byte[].class).invoke(null, bytes);
             Object pipe = pipeline(ctx);
             Object target = tls ? ctx : findMethod(pipe.getClass(), "firstContext").invoke(pipe);
@@ -731,7 +753,12 @@ public abstract class AbstractNettyHttpSniffer {
                 Object listener = Proxy.newProxyInstance(nettyLoader, new Class<?>[]{C_GFLISTENER},
                         (p, m, a) -> {
                             if ("operationComplete".equals(m.getName())) {
-                                onWriteDone(ctx, st);
+                                Object writeFuture = (a != null && a.length > 0) ? a[0] : null;
+                                if (isFutureSuccess(writeFuture)) {
+                                    onWriteDone(ctx, st);
+                                } else {
+                                    closeChannel(ctx);
+                                }
                             }
                             return null;
                         });
@@ -749,6 +776,10 @@ public abstract class AbstractNettyHttpSniffer {
 
     private void onWriteDone(Object ctx, SnifferState st) {
         try {
+            if (!isChannelActive(ctx)) {
+                closeChannel(ctx);
+                return;
+            }
             Object ch = channel(ctx);
             Object cfg = findMethod(ch.getClass(), "config").invoke(ch);
             findMethod(cfg.getClass(), "setAutoRead", boolean.class).invoke(cfg, true);
@@ -1040,6 +1071,27 @@ public abstract class AbstractNettyHttpSniffer {
             Object ch = channel(ctx);
             findMethod(ch.getClass(), "close").invoke(ch);
         } catch (Throwable ignored) {
+        }
+    }
+
+    /** 反射调用 channel().isActive()；反射链异常时按不可用处理，避免继续向已关闭连接执行业务。 */
+    private static boolean isChannelActive(Object ctx) {
+        try {
+            Object ch = channel(ctx);
+            return Boolean.TRUE.equals(findMethod(ch.getClass(), "isActive").invoke(ch));
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private static boolean isFutureSuccess(Object future) {
+        if (future == null) {
+            return false;
+        }
+        try {
+            return Boolean.TRUE.equals(findMethod(future.getClass(), "isSuccess").invoke(future));
+        } catch (Throwable t) {
+            return false;
         }
     }
 

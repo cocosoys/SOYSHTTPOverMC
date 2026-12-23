@@ -124,8 +124,8 @@ sniffer:
   # HTTP 请求体上限（字节），超过返回 413
   max-body-bytes: 8388608
   # 秒杀/高并发防护：
-  # 同时阻塞在 HTTP 后端等待（future.get）的请求数上限（默认 4）。每个请求在经 HTTP 后端处理期间
-  # 占用一个 worker；达到该值且队列满后，新请求直接 503 快速失败，直到有空位（不再堆积）。
+  # 同时处理 HTTP 业务的 sniffer worker 上限（默认 4）。每个请求占用一个 worker；
+  # 达到该值且队列满后，新请求直接 503 快速失败，直到有空位（不再堆积）。
   # 日常负载可适当调大（如 4~8），需权衡单连接吞吐。
   http-concurrency: 4
   # 等待中的请求队列容量（满后新请求直接 503）
@@ -141,17 +141,17 @@ sniffer:
 #  HTTP 后端传输模式
 # ----------------------------------------------------------------------------
 # 控制 HTTP 请求从网关层到业务处理层（WebFrontendHandler）的传输方式。
-# 四种模式可选，默认 netty-eventloop（延迟低且不阻塞 IO 线程）：
+# 四种模式可选，默认 direct（调用方已隔离业务线程，延迟最低）：
 #
-#   direct            - 直接调用：在 Netty IO 线程直接调用 WebFrontendHandler，
-#                       延迟最低（<1ms），但高并发下会阻塞 IO 线程影响其他连接。
-#   netty-eventloop   - Netty EventLoop（默认，推荐）：提交到独立 Netty EventLoop 处理，
-#                       延迟低（~1-3ms），不阻塞网关 IO 线程。
+#   direct            - 直接调用：在当前业务线程（sniffer worker / standalone 有界工作池）
+#                       直接调用 WebFrontendHandler，延迟最低（<1ms），不阻塞 Netty IO 线程。
+#   netty-eventloop   - Netty EventLoop（可选）：提交到独立 Netty EventLoop 处理；同端口嗅探
+#                       模式下会再嵌套一层线程池，延迟略增。
 #   memory-queue      - 内存队列：提交到有界 ArrayBlockingQueue，worker 线程处理，
 #                       支持背压（队列满返回 503），延迟略高（~2-5ms）。
 #   standalone-server - 独立 HTTP 服务器：在独立端口启动 Netty HTTP 服务器，
-#                       不使用同端口嗅探，延迟最低（<1ms），实现最简单可靠。
-#                       需配置下方 standalone-server.host / port。
+#                       不使用同端口嗅探；业务请求提交到独立有界工作池，不阻塞 IO 线程，
+#                       工作池或队列满时返回 503。需配置下方 standalone-server.host / port。
 #
 # 配置结构：每种模式的参数放在 http-backend.<mode> 下（如 http-backend.netty-eventloop.threads）。
 #
@@ -166,7 +166,7 @@ sniffer:
 http-backend:
   # 传输模式：direct / netty-eventloop / memory-queue / standalone-server
   # ⚠ 1.6.4 / 1.7.10：direct / memory-queue / netty-eventloop 均可用（见上方版本限制）
-  mode: "netty-eventloop"
+  mode: "direct"
 
   # direct 模式：无额外参数
   direct: {}
@@ -189,6 +189,10 @@ http-backend:
     host: "0.0.0.0"
     # 监听端口（默认 25565，需与 MC 端口不同）
     port: 25565
+    # 业务处理有界工作池线程数（默认 4）
+    workers: 4
+    # 工作池等待队列容量（默认 64；满则返回 503）
+    queue-capacity: 64
 
 
 # ======================================================================================

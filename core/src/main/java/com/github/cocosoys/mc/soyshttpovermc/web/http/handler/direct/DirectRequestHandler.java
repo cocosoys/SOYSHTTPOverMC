@@ -7,10 +7,10 @@ import com.github.cocosoys.mc.soyshttpovermc.web.proto.FrameProto;
 import java.util.Map;
 
 /**
- * 直接调用模式：在当前线程（Netty IO 线程）直接调用 WebFrontendHandler.handle()。
+ * 直接调用模式：在当前业务线程直接调用 WebFrontendHandler.handle()。
  *
- * <p>延迟最低（<1ms），但会阻塞 Netty IO 线程，高并发下可能影响其他连接的处理。
- * 适用于低并发、追求最低延迟的场景。</p>
+ * <p>同端口嗅探模式下运行在 sniffer worker 线程，standalone-server 模式下运行在独立有界工作池；
+ * 延迟最低（&lt;1ms），不会阻塞 Netty IO 线程。</p>
  */
 public class DirectRequestHandler extends AbstractHttpRequestHandler {
 

@@ -267,7 +267,7 @@ public class HttpOverMcPluginProxy {
         // 5) 注解式 API 框架 + 网页登记 + 事件监听 + 系统级 API
         initApiFramework(gatewayDir);
         // 5.5) 读取 HTTP 后端模式
-        HttpBackendMode backendMode = HttpBackendMode.from(coreConfig().getString("http-backend.mode", "netty-eventloop"));
+        HttpBackendMode backendMode = HttpBackendMode.from(coreConfig().getString("http-backend.mode", "direct"));
         // 6.5) 对外集成门面
         initApiImpl();
 
@@ -654,7 +654,7 @@ public class HttpOverMcPluginProxy {
      */
     private void loadCoreConfig() {
         // 读取 HTTP 后端模式
-        HttpBackendMode backendMode = HttpBackendMode.from(coreConfig().getString("http-backend.mode", "netty-eventloop"));
+        HttpBackendMode backendMode = HttpBackendMode.from(coreConfig().getString("http-backend.mode", "direct"));
         plugin.setHttpBackendMode(backendMode);
 
         plugin.setProxyPlatform(ProxyDetector.detect(plugin.getPlatform()));
@@ -853,8 +853,8 @@ public class HttpOverMcPluginProxy {
      * 启动 HTTP 服务：同端口嗅探模式安装 SocketSniffer，独立服务器模式启动 StandaloneHttpServer。
      */
     private void initSniffer(RequestStats stats) {
-        // 读取 HTTP 后端模式
-        String modeStr = coreConfig().getString("http-backend.mode", "netty-eventloop");
+        // 读取 HTTP 后端模式（嗅探器 worker 线程已与 Netty IO 线程隔离，默认 direct 避免二次线程池嵌套）
+        String modeStr = coreConfig().getString("http-backend.mode", "direct");
         HttpBackendMode mode = HttpBackendMode.from(modeStr);
         plugin.setHttpBackendMode(mode);
         log.infoT("log.sniffer.backend-mode", "HTTP 后端模式: {0}", mode.configName());
@@ -965,12 +965,14 @@ public class HttpOverMcPluginProxy {
         String host = getBackendString("standalone-server", "host", "0.0.0.0");
         int port = getBackendInt("standalone-server", "port", 25565);
         int maxBody = Math.max(1024, plugin.getMaxBody());
+        int workers = Math.max(1, getBackendInt("standalone-server", "workers", 4));
+        int queueCapacity = Math.max(1, getBackendInt("standalone-server", "queue-capacity", 64));
 
         StandaloneHttpServer server = new StandaloneHttpServer(
                 plugin, handler, plugin.getGateway(), stats,
                 host, port, getTlsEngineSupplier(), maxBody,
                 plugin.getWebRegistry() == null ? null : plugin.getWebRegistry().upstreamRegistry(),
-                trustedProxyPolicy);
+                trustedProxyPolicy, workers, queueCapacity);
         plugin.setStandaloneServer(server);
         try {
             server.start();

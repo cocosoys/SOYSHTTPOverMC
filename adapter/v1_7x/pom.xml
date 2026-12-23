@@ -87,7 +87,7 @@
         <!--
           netty-all 4.1.24（版本由根 pom dependencyManagement 管理）：1.7.10 服务端的 netty
           为 relocate 版（net.minecraft.util.io.netty.*），无 io.netty.* 可用。core 的
-          NettyEventLoopRequestHandler 在 http-backend.mode=netty-eventloop（默认）时 new
+          NettyEventLoopRequestHandler 在 http-backend.mode=netty-eventloop 时 new
           NioEventLoopGroup 需要 io.netty，故以 runtime scope 随 fat jar 内嵌，解锁低版本
           netty-eventloop 后端模式。同端口探测仍走本模块反射桥（relocate netty），不受影响。
         -->

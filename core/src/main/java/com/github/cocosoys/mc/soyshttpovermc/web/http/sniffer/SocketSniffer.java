@@ -604,6 +604,9 @@ public class SocketSniffer {
 
     // ===== HTTP 处理（在线程池中执行，不阻塞 Netty IO 线程）=====
     private void handleHttp(ChannelHandlerContext ctx, HttpSnifferHandler self, RequestParsed p, boolean tls) {
+        if (!ctx.channel().isActive()) {
+            return;
+        }
         long t0 = System.nanoTime();
         int code = 200;
         final String ip = clientIp(ctx, p.headers);
@@ -659,8 +662,15 @@ public class SocketSniffer {
                 }
             }
 
+            if (!ctx.channel().isActive()) {
+                code = 499;
+                return;
+            }
             FrameProto.HttpResponseFrame resp = handler.handle(p.method, p.path, p.headers, p.body);
             code = resp.getStatusCode();
+            if (!ctx.channel().isActive()) {
+                return;
+            }
             byte[] body = resp.getBody().toByteArray();
             String contentType = resp.getHeadersMap().get("Content-Type");
             if (contentType == null) contentType = MimeTypes.OCTET_STREAM;
@@ -739,16 +749,34 @@ public class SocketSniffer {
      * keep-alive 时不关闭连接，并在写出完成后恢复读取（处理同一连接的后续请求）。
      */
     private void writeResponse(ChannelHandlerContext ctx, ByteBuf out, boolean tls, boolean keepAlive) {
+        if (!ctx.channel().isActive()) {
+            if (out.refCnt() > 0) {
+                out.release();
+            }
+            return;
+        }
         if (tls) {
             if (keepAlive) {
-                ctx.writeAndFlush(out).addListener(f -> onKeepAliveDone(ctx));
+                ctx.writeAndFlush(out).addListener(f -> {
+                    if (f.isSuccess()) {
+                        onKeepAliveDone(ctx);
+                    } else {
+                        ctx.close();
+                    }
+                });
             } else {
                 ctx.writeAndFlush(out).addListener(ChannelFutureListener.CLOSE);
             }
         } else {
             ChannelHandlerContext fc = ctx.pipeline().firstContext();
             if (keepAlive) {
-                fc.writeAndFlush(out).addListener(f -> onKeepAliveDone(ctx));
+                fc.writeAndFlush(out).addListener(f -> {
+                    if (f.isSuccess()) {
+                        onKeepAliveDone(ctx);
+                    } else {
+                        ctx.close();
+                    }
+                });
             } else {
                 fc.writeAndFlush(out).addListener(ChannelFutureListener.CLOSE);
             }
@@ -760,6 +788,9 @@ public class SocketSniffer {
      */
     private void onKeepAliveDone(ChannelHandlerContext ctx) {
         try {
+            if (!ctx.channel().isActive()) {
+                return;
+            }
             HttpSnifferHandler h = (HttpSnifferHandler) ctx.handler();
             // 保留协议类型（TLS/明文），不重置为 UNKNOWN：
             // TLS 连接上 SslHandler 已解密后续请求，若重置为 UNKNOWN，classify 会把解密后的明文
