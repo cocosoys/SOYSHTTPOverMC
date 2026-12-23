@@ -99,7 +99,7 @@ public final class PlayerNames {
             OfflinePlayer offline = Bukkit.getOfflinePlayer(name);
             return offline != null && offline.isOp();
         } catch (Throwable t) {
-            log.debugT("log.identity.op-check-fail", "[identity] OP 判定失败: {0} ({1})", name, t);
+            log.debugT(t, "log.identity.op-check-fail", "[identity] OP 判定失败: {0} ({1})", name, t);
             return false;
         }
     }

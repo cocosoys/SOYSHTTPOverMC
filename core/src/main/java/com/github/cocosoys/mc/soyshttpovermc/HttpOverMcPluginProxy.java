@@ -156,7 +156,7 @@ public class HttpOverMcPluginProxy {
             com.github.cocosoys.mc.soyshttpovermc.platform.PlatformYaml.save(coreConfig(),
                     new File(plugin.getDataFolder(), "config.yml"));
         } catch (java.io.IOException e) {
-            log.warnT("log.plugin.save-config-fail", "保存 config.yml 失败: {0}", e);
+            log.warnT(e, "log.plugin.save-config-fail", "保存 config.yml 失败: {0}", e);
         }
     }
 
@@ -306,7 +306,7 @@ public class HttpOverMcPluginProxy {
             try {
                 installer.uninstall(handle);
             } catch (Throwable t) {
-                log.warnT("log.sniffer.adapter-uninstall-fail",
+                log.warnT(t, "log.sniffer.adapter-uninstall-fail",
                         "卸载版本兼容嗅探器({0})失败: {1}", installer.id(), describeError(t), t);
             }
             plugin.setSnifferHandle(null);
@@ -541,7 +541,7 @@ public class HttpOverMcPluginProxy {
                     "Web 内容缓存已装配: maxBytes={0} maxEntries={1} ttl={2}s pinned={3} largeThreshold={4} largeMax={5}",
                     cacheMaxBytes, cacheMaxEntries, cacheTtlSeconds, pinned, largeThreshold, plugin.getLargeFileMaxBytes());
         } catch (Throwable t) {
-            log.warnT("log.plugin.web-cache-fail", "Web 内容缓存装配失败（将按无缓存运行）: {0}", t);
+            log.warnT(t, "log.plugin.web-cache-fail", "Web 内容缓存装配失败（将按无缓存运行）: {0}", t);
             plugin.setWebContentCache(null);
             plugin.setLargeFileLoaderRegistry(null);
         }
@@ -906,7 +906,7 @@ public class HttpOverMcPluginProxy {
                 log.warnT("log.sniffer.adapter-install-empty",
                         "版本兼容嗅探器({0})安装返回空句柄，回退内置嗅探器", installer.id());
             } catch (Throwable e) {
-                log.warnT("log.sniffer.adapter-install-fail",
+                log.warnT(e, "log.sniffer.adapter-install-fail",
                         "版本兼容嗅探器({0})安装失败，回退内置嗅探器: {1}", installer.id(), describeError(e), e);
             }
         }
@@ -975,7 +975,7 @@ public class HttpOverMcPluginProxy {
         try {
             server.start();
         } catch (Exception e) {
-            log.errorT("log.standalone.start-fail", "独立 HTTP 服务器启动失败: {0}", String.valueOf(e), e);
+            log.errorT(e, "log.standalone.start-fail", "独立 HTTP 服务器启动失败: {0}", String.valueOf(e), e);
         }
     }
 

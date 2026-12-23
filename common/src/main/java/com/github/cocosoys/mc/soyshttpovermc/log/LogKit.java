@@ -168,6 +168,22 @@ public class LogKit {
         if (enabled(1)) print(1, null, fmt, args);
     }
 
+    public void trace(Throwable throwable, String fmt, Object... args) {
+        if (enabled(5)) print(5, null, fmt, throwable, args);
+    }
+
+    public void debug(Throwable throwable, String fmt, Object... args) {
+        if (enabled(4)) print(4, null, fmt, throwable, args);
+    }
+
+    public void info(Throwable throwable, String fmt, Object... args) {
+        if (enabled(3)) print(3, null, fmt, throwable, args);
+    }
+
+    public void warn(Throwable throwable, String fmt, Object... args) {
+        if (enabled(2)) print(2, null, fmt, throwable, args);
+    }
+
     public void error(Throwable throwable, String fmt, Object... args) {
         if (enabled(1)) print(1, null, fmt, throwable, args);
     }
@@ -198,25 +214,41 @@ public class LogKit {
         if (enabled(1)) print(1, i18nKey, fallback, throwable, args);
     }
 
+    public void traceT(Throwable throwable, String i18nKey, String fallback, Object... args) {
+        if (enabled(5)) print(5, i18nKey, fallback, throwable, args);
+    }
+
+    public void debugT(Throwable throwable, String i18nKey, String fallback, Object... args) {
+        if (enabled(4)) print(4, i18nKey, fallback, throwable, args);
+    }
+
+    public void infoT(Throwable throwable, String i18nKey, String fallback, Object... args) {
+        if (enabled(3)) print(3, i18nKey, fallback, throwable, args);
+    }
+
+    public void warnT(Throwable throwable, String i18nKey, String fallback, Object... args) {
+        if (enabled(2)) print(2, i18nKey, fallback, throwable, args);
+    }
+
     // ========= 便捷单参（消息原样，不做占位符替换） =========
     public void trace(String msg) {
-        print(5, null, msg);
+        if (enabled(5)) print(5, null, msg);
     }
 
     public void debug(String msg) {
-        print(4, null, msg);
+        if (enabled(4)) print(4, null, msg);
     }
 
     public void info(String msg) {
-        print(3, null, msg);
+        if (enabled(3)) print(3, null, msg);
     }
 
     public void warn(String msg) {
-        print(2, null, msg);
+        if (enabled(2)) print(2, null, msg);
     }
 
     public void error(String msg) {
-        print(1, null, msg);
+        if (enabled(1)) print(1, null, msg);
     }
 
     public void error(String msg, Throwable throwable) {

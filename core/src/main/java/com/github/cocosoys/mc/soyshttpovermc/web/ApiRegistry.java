@@ -458,7 +458,7 @@ public class ApiRegistry implements AnonymousProbe {
                     return finish.apply(AjaxResult.forbiddenT("ajax.registry.no-permission", "无权限访问: {0}（需要 {1}）", meta.apiName, meta.permission));
                 }
             } catch (Exception e) {
-                log.warnT("log.registry.permission-service-error", "PermissionService 异常，按拒绝处理: {0}", e);
+                log.warnT(e, "log.registry.permission-service-error", "PermissionService 异常，按拒绝处理: {0}", e);
                 return finish.apply(AjaxResult.forbiddenT("ajax.registry.permission-service-error", "权限服务异常"));
             }
         }
@@ -563,7 +563,7 @@ public class ApiRegistry implements AnonymousProbe {
                         log.infoT("log.registry.token-upgraded", "离线令牌已自动升级为在线令牌（响应附带 Set-Cookie + X-Soys-New-Token）");
                     }
                 } catch (Throwable t) {
-                    log.warnT("log.registry.token-upgrade-error", "离线令牌自动升级异常: {0}", t, t);
+                    log.warnT(t, "log.registry.token-upgrade-error", "离线令牌自动升级异常: {0}", t);
                 }
             }
             // 响应控制：ApiResponse 携带自定义状态码/响应头（302 跳转、Set-Cookie、错误状态码等），
@@ -574,12 +574,12 @@ public class ApiRegistry implements AnonymousProbe {
         } catch (InvocationTargetException e) {
             Throwable cause = e.getCause() == null ? e : e.getCause();
             String ref = AuthUtils.generateToken("err_", 6);
-            log.warnT("log.registry.api-handle-error", "API 处理异常 {0} (ref={1}): {2}", meta.method.getName(), ref, cause, cause);
+            log.warnT(cause, "log.registry.api-handle-error", "API 处理异常 {0} (ref={1}): {2}", meta.method.getName(), ref, cause);
             // 脱敏：不向外暴露内部异常信息，仅返回关联 ref 便于服务端定位
             return finish.apply(AjaxResult.errorT(500, "ajax.registry.internal-error", "服务器内部错误 (ref={0})", ref));
         } catch (Exception e) {
             String ref = AuthUtils.generateToken("err_", 6);
-            log.warnT("log.registry.api-invoke-error", "API 调用异常 {0} (ref={1}): {2}", meta.method.getName(), ref, e, e);
+            log.warnT(e, "log.registry.api-invoke-error", "API 调用异常 {0} (ref={1}): {2}", meta.method.getName(), ref, e);
             return finish.apply(AjaxResult.errorT(500, "ajax.registry.internal-error", "服务器内部错误 (ref={0})", ref));
         }
     }

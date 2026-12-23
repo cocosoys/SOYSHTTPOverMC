@@ -55,7 +55,7 @@ public final class BukkitCompat {
             }
             return fallback();
         } catch (IllegalAccessException | InvocationTargetException | RuntimeException e) {
-            log.warnT("log.adapter.get-online-players-failed", "[adapter] getOnlinePlayers 反射调用失败，回退空列表", e);
+            log.warnT(e, "log.adapter.get-online-players-failed", "[adapter] getOnlinePlayers 反射调用失败，回退空列表", e);
             return Collections.emptyList();
         }
     }

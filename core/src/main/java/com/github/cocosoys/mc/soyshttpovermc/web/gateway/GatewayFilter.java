@@ -250,7 +250,7 @@ public class GatewayFilter {
                 PolicyResult r = p.check(ctx);
                 if (r != null && !r.isAllow()) return new Outcome(p, r);
             } catch (Exception e) {
-                log.warnT("log.gateway.policy-error", "策略 {0} 执行异常，按拒绝处理: {1}", p.name(), e, e);
+                log.warnT(e, "log.gateway.policy-error", "策略 {0} 执行异常，按拒绝处理: {1}", p.name(), e);
                 return new Outcome(p, PolicyResult.deny(500, "Internal Server Error: policy " + p.name()));
             }
         }

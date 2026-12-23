@@ -136,7 +136,7 @@ public final class WsTunnel {
                                 ch.pipeline().addLast("soys-upstream-ssl",
                                         new SslHandler(UpstreamTls.createClientSSLEngine(target)));
                             } catch (Throwable e) {
-                                log.warnT("log.upstream.ws-tls-fail", "构建上游 TLS 失败: {0}", String.valueOf(e));
+                                log.warnT(e, "log.upstream.ws-tls-fail", "构建上游 TLS 失败: {0}", String.valueOf(e));
                                 ch.close();
                                 return;
                             }
@@ -341,7 +341,7 @@ public final class WsTunnel {
 
         @Override
         public void exceptionCaught(ChannelHandlerContext chCtx, Throwable cause) {
-            log.warnT("log.upstream.ws-upstream-error", "上游隧道异常: {0}", String.valueOf(cause));
+            log.warnT(cause, "log.upstream.ws-upstream-error", "上游隧道异常: {0}", String.valueOf(cause));
             chCtx.close();
         }
 

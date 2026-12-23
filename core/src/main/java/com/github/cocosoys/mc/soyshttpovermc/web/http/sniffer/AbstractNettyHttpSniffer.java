@@ -313,7 +313,7 @@ public abstract class AbstractNettyHttpSniffer {
                         }
                         fireChannelRead(ctx, msg);
                     } catch (Throwable t) {
-                        log.warnT("log.adapter." + logTag().replace(".", "") + ".parent-inject-failed",
+                        log.warnT(t, "log.adapter." + logTag().replace(".", "") + ".parent-inject-failed",
                                 "[adapter/{0}] ParentInjector.channelRead 异常", logTag(), t);
                     }
                 } else if (isForwardableLifecycle(name) || "exceptionCaught".equals(name)) {
@@ -322,7 +322,7 @@ public abstract class AbstractNettyHttpSniffer {
                     try {
                         fireLifecycle(args[0], name, args);
                     } catch (Throwable t) {
-                        log.warnT("log.adapter." + logTag().replace(".", "") + ".parent-inject-failed",
+                        log.warnT(t, "log.adapter." + logTag().replace(".", "") + ".parent-inject-failed",
                                 "[adapter/{0}] ParentInjector.{1} 透传异常", logTag(), name, t);
                     }
                 }
@@ -427,7 +427,7 @@ public abstract class AbstractNettyHttpSniffer {
                     fireLifecycle(args[0], name, args);
                 }
             } catch (Throwable t) {
-                log.warnT("log.adapter." + logTag().replace(".", "") + ".callback-failed",
+                log.warnT(t, "log.adapter." + logTag().replace(".", "") + ".callback-failed",
                         "[adapter/{0}] HttpSniffer 回调异常({1})", logTag(), name, t);
                 try {
                     closeChannel((Object) args[0]);
@@ -709,7 +709,7 @@ public abstract class AbstractNettyHttpSniffer {
             writeResponse(ctx, st, out, tls, keepAlive);
         } catch (Exception e) {
             code = 502;
-            log.warnT("log.adapter." + logTag().replace(".", "") + ".tunnel-failed",
+            log.warnT(e, "log.adapter." + logTag().replace(".", "") + ".tunnel-failed",
                     "[adapter/{0}] 隧道转换失败", logTag(), e);
             writeRaw(ctx, st, "HTTP-Over-MC tunnel error: "
                     + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()), 502, tls);
@@ -741,7 +741,7 @@ public abstract class AbstractNettyHttpSniffer {
                 findMethod(future.getClass(), "addListener", C_GFLISTENER).invoke(future, closeL);
             }
         } catch (Throwable t) {
-            log.warnT("log.adapter." + logTag().replace(".", "") + ".write-failed",
+            log.warnT(t, "log.adapter." + logTag().replace(".", "") + ".write-failed",
                     "[adapter/{0}] 写出 HTTP 响应失败", logTag(), t);
             closeChannel(ctx);
         }
@@ -887,7 +887,7 @@ public abstract class AbstractNettyHttpSniffer {
                         findMethod(target.getClass(), "writeAndFlush", Object.class).invoke(target, buf);
                     }
                 } catch (Throwable t) {
-                    log.warnT("log.adapter." + logTag().replace(".", "") + ".ws-write-failed",
+                    log.warnT(t, "log.adapter." + logTag().replace(".", "") + ".ws-write-failed",
                             "[adapter/{0}] WebSocket 写回客户端失败: {1}", logTag(), String.valueOf(t));
                 }
             });
@@ -956,7 +956,7 @@ public abstract class AbstractNettyHttpSniffer {
                     // 切换完成后再恢复读取，避免窗口期丢字节
                     setAutoRead(ctx, true);
                 } catch (Throwable t) {
-                    log.warnT("log.adapter." + logTag().replace(".", "") + ".ws-relay-failed",
+                    log.warnT(t, "log.adapter." + logTag().replace(".", "") + ".ws-relay-failed",
                             "[adapter/{0}] 安装 WebSocket relay 失败: {1}", logTag(), String.valueOf(t));
                     closeChannel(ctx);
                 }
@@ -1000,7 +1000,7 @@ public abstract class AbstractNettyHttpSniffer {
                         fireLifecycle(args[0], name, args);
                     }
                 } catch (Throwable t) {
-                    log.warnT("log.adapter." + logTag().replace(".", "") + ".callback-failed",
+                    log.warnT(t, "log.adapter." + logTag().replace(".", "") + ".callback-failed",
                             "[adapter/{0}] WebSocket relay 回调异常({1})", logTag(), name, t);
                 }
                 return null;

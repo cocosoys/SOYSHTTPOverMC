@@ -46,15 +46,15 @@ public final class DataRegistrationImpl implements DataRegistrationApi {
             if ("disable".equalsIgnoreCase(failAct)) {
                 try {
                     owner.getServer().getPluginManager().disablePlugin(owner);
-                    log.warnT("log.datareg.disable",
+                    log.warnT(err, "log.datareg.disable",
                             "[数据注册] {0} 安装/更新失败，auto.ops.fail=disable，已禁用该插件: {1}",
                             name, err);
                 } catch (Exception ex) {
-                    log.warnT("log.datareg.disable-failed",
+                    log.warnT(err, "log.datareg.disable-failed",
                             "[数据注册] {0} 安装/更新失败（禁用该插件失败）: {1}", name, err);
                 }
             } else {
-                log.warnT("log.datareg.fail-install", "[数据注册] {0} 安装/更新失败: {1}", name, err);
+                log.warnT(err, "log.datareg.fail-install", "[数据注册] {0} 安装/更新失败: {1}", name, err);
             }
             return null;
         }
@@ -84,7 +84,7 @@ public final class DataRegistrationImpl implements DataRegistrationApi {
         }
         String err = AutoOps.purge(hostPlugin.getPlatform(), handle.getSpec());
         if (err != null) {
-            log.warnT("log.datareg.fail-purge", "[数据注册] {0} 清理失败: {1}", handle.getSpec().getPluginName(), err);
+            log.warnT(err, "log.datareg.fail-purge", "[数据注册] {0} 清理失败: {1}", handle.getSpec().getPluginName(), err);
             return false;
         }
         return true;
@@ -144,7 +144,7 @@ public final class DataRegistrationImpl implements DataRegistrationApi {
         h.getSpec().setSchemaVersion(targetVersion); // 临时覆盖目标版本（meta 幂等不回退）
         String err = AutoOps.install(hostPlugin.getPlatform(), h.getOwner().getClass().getClassLoader(), h.getSpec());
         if (err != null) {
-            log.warnT("log.datareg.fail-migrate", "[数据注册] {0} 迁移到 V{1} 失败: {2}", pluginName, targetVersion, err);
+            log.warnT(err, "log.datareg.fail-migrate", "[数据注册] {0} 迁移到 V{1} 失败: {2}", pluginName, targetVersion, err);
             return false;
         }
         return true;
@@ -165,7 +165,7 @@ public final class DataRegistrationImpl implements DataRegistrationApi {
         }
         String err = AutoOps.install(hostPlugin.getPlatform(), h.getOwner().getClass().getClassLoader(), h.getSpec());
         if (err != null) {
-            log.warnT("log.datareg.fail-reinstall", "[数据注册] {0} 重装失败: {1}", pluginName, err);
+            log.warnT(err, "log.datareg.fail-reinstall", "[数据注册] {0} 重装失败: {1}", pluginName, err);
             return false;
         }
         return true;

@@ -78,7 +78,7 @@ public final class Platforms {
                 }
             } catch (Throwable t) {
                 // ServiceLoader 失败不阻断，回退到 bound；记录日志便于排障（原实现静默吞异常，失败零日志）
-                log.warnT("log.platform.service-failed",
+                log.warnT(t, "log.platform.service-failed",
                         "ServiceLoader 加载 Platform 实现失败，将回退 core 默认绑定", t);
             }
         }

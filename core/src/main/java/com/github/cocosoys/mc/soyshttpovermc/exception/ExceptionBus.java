@@ -83,12 +83,15 @@ public final class ExceptionBus {
 
     private static void dispatch(SoysHttpException e) {
         if (e.getPlugin() != null) {
-            log.errorT("log.exception.dispatch-with-plugin", "[{0}] {1} {2} (plugin={3})", e.getModule(), e.getCode(), e.getMessage(), e.getPlugin());
+            log.errorT(e, "log.exception.dispatch-with-plugin", "[{0}] {1} {2} (plugin={3})", e.getModule(), e.getCode(), e.getMessage(), e.getPlugin());
         } else {
-            log.errorT("log.exception.dispatch", "[{0}] {1} {2}", e.getModule(), e.getCode(), e.getMessage());
+            log.errorT(e, "log.exception.dispatch", "[{0}] {1} {2}", e.getModule(), e.getCode(), e.getMessage());
         }
         Throwable cause = e.getCause();
-        if (cause != null) log.errorT("log.exception.caused-by", "  Caused by: {0}", cause);
+        if (cause != null) {
+            // 完整 cause 链已由上面的 errorT(e, ...) 堆栈输出，此处仅保留一行摘要，避免重复堆栈。
+            log.errorT("log.exception.caused-by", "  Caused by: {0}", cause);
+        }
 
         for (ExceptionHandler h : handlers) {
             try {

@@ -57,7 +57,7 @@ public class EulaSubCommand extends SubCommand {
                 sender.sendMessage("  §7" + line.replace("§", "&"));
             }
         } catch (Throwable t) {
-            log.warnT("log.command.eula-read-fail", "读取 EULA.yml 失败: {0}", String.valueOf(t));
+            log.warnT(t, "log.command.eula-read-fail", "读取 EULA.yml 失败: {0}", String.valueOf(t));
             msgT(sender, "command.eula.read-fail", "§c读取 EULA.yml 失败: {0}", String.valueOf(t.getMessage()));
             return;
         }

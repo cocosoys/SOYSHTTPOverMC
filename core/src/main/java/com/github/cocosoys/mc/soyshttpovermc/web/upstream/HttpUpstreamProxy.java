@@ -137,7 +137,7 @@ public final class HttpUpstreamProxy {
             // 只要有 SSL 异常就归到 handshake 阶段，避免暴露成笼统的 request/response
             String reportStage = "tls".equals(kind) ? STAGE_HANDSHAKE : stage;
             // 详情只进服务端日志；响应体只给 kind/stage/upstream(baseUrl)/path（均不含 query）
-            log.warnT("log.upstream.http-fail", "上游转发失败 {0} -> {1} (kind={2}, stage={3}): {4}",
+            log.warnT(e, "log.upstream.http-fail", "上游转发失败 {0} -> {1} (kind={2}, stage={3}): {4}",
                     reportPath, target.getBaseUrl(), kind, reportStage, String.valueOf(e));
             return upstreamErrorFrame(kind, reportStage, target.getBaseUrl(), reportPath);
         } finally {

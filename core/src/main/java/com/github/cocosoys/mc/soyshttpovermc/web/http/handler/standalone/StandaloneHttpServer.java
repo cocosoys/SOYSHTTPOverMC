@@ -243,7 +243,7 @@ public class StandaloneHttpServer {
                     stats.recordRequest(method, path, statusCode, elapsedUs);
                 }
             } catch (Throwable t) {
-                log.warnT("log.server.standalone-request-error", "独立服务器处理请求异常: {0}", t);
+                log.warnT(t, "log.server.standalone-request-error", "独立服务器处理请求异常: {0}", t);
                 writeResponse(ctx, 500, INTERNAL_ERROR_BODY, null,
                         "application/json; charset=utf-8", false);
             } finally {
@@ -253,7 +253,7 @@ public class StandaloneHttpServer {
 
         @Override
         public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
-            log.warnT("log.server.standalone-connection-error", "独立服务器连接异常: {0}", cause);
+            log.warnT(cause, "log.server.standalone-connection-error", "独立服务器连接异常: {0}", cause);
             ctx.close();
         }
 
@@ -474,7 +474,7 @@ public class StandaloneHttpServer {
 
         @Override
         public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
-            log.warnT("log.upstream.ws-client-error", "客户端隧道异常: {0}", String.valueOf(cause));
+            log.warnT(cause, "log.upstream.ws-client-error", "客户端隧道异常: {0}", String.valueOf(cause));
             ctx.close();
         }
     }

@@ -133,7 +133,7 @@ public class AuthMeLoginProvider implements LoginProvider, Listener {
                 }
                 return ok;
             } catch (Throwable t) {
-                log.warnT("log.authme.compare-fallback", "AuthMe 底层密码比对异常，回退 AuthMeApi: {0}", t);
+                log.warnT(t, "log.authme.compare-fallback", "AuthMe 底层密码比对异常，回退 AuthMeApi: {0}", t);
             }
         }
         // 兜底：AuthMeApi.checkPassword（两参版同样为纯数据库比对，但依赖单例初始化，5.5.0-SNAPSHOT 可能为 null）
@@ -145,7 +145,7 @@ public class AuthMeLoginProvider implements LoginProvider, Listener {
             }
             return api.checkPassword(playerName, password);
         } catch (Throwable t) {
-            log.warnT("log.authme.verify-exception", "AuthMe 密码校验异常: {0}", t);
+            log.warnT(t, "log.authme.verify-exception", "AuthMe 密码校验异常: {0}", t);
             return false;
         }
     }
@@ -187,7 +187,7 @@ public class AuthMeLoginProvider implements LoginProvider, Listener {
                         context.getMcHost(), context.getMcPort());
                 LinkMessageUtil.send(player, url, "&a[HTTP-Over-MC] 点击此处完成网页登录验证，获取访问令牌");
             } catch (Throwable t) {
-                log.warnT("log.authme.ticket-send-fail", "发送网页登录链接失败: {0}", t);
+                log.warnT(t, "log.authme.ticket-send-fail", "发送网页登录链接失败: {0}", t);
             }
         }
         if (upgraded > 0) {
@@ -220,7 +220,7 @@ public class AuthMeLoginProvider implements LoginProvider, Listener {
                     log.infoT("log.authme.web-ip-auto-login-skip", "玩家 {0} 网页端已登录但未注册 AuthMe，跳过强制登录(ip={1})", name, gameIp);
                 }
             } catch (Throwable t) {
-                log.warnT("log.authme.web-ip-auto-login-fail", "玩家 {0} 网页→游戏免登录失败: {1}", name, t);
+                log.warnT(t, "log.authme.web-ip-auto-login-fail", "玩家 {0} 网页→游戏免登录失败: {1}", name, t);
             }
         }
     }
@@ -276,7 +276,7 @@ public class AuthMeLoginProvider implements LoginProvider, Listener {
                         }
                     }
                 } catch (Throwable t) {
-                    log.infoT("log.authme.injector-ps-fail", "AuthMe injector 获取 PasswordSecurity 失败: {0}", t);
+                    log.infoT(t, "log.authme.injector-ps-fail", "AuthMe injector 获取 PasswordSecurity 失败: {0}", t);
                 }
             }
 
@@ -293,7 +293,7 @@ public class AuthMeLoginProvider implements LoginProvider, Listener {
                         }
                     }
                 } catch (Throwable t) {
-                    log.infoT("log.authme.api-ps-fail", "AuthMeApi 单例字段获取 PasswordSecurity 失败: {0}", t);
+                    log.infoT(t, "log.authme.api-ps-fail", "AuthMeApi 单例字段获取 PasswordSecurity 失败: {0}", t);
                 }
             }
 
@@ -303,7 +303,7 @@ public class AuthMeLoginProvider implements LoginProvider, Listener {
                             ? I18n.t("provider.authme.status-enabled", "已启用")
                             : I18n.t("provider.authme.status-fallback", "不可用，将回退 AuthMeApi"));
         } catch (Throwable t) {
-            log.warnT("log.authme.init-fail", "AuthMe 底层句柄初始化失败: {0}", t);
+            log.warnT(t, "log.authme.init-fail", "AuthMe 底层句柄初始化失败: {0}", t);
         }
     }
 

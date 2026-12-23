@@ -71,7 +71,7 @@ public class SqlBackendExecutor implements IBackendExecutor {
             return initDirect(ds, ds.getJdbcUrl().startsWith("jdbc:sqlite:")
                     ? StorageType.SQLITE.getId() : StorageType.MYSQL.getId());
         } catch (Throwable t) {
-            log.warnT("log.orm.sql-init-failed", "[ORM] SQL 后端初始化失败: {0}", t);
+            log.warnT(t, "log.orm.sql-init-failed", "[ORM] SQL 后端初始化失败: {0}", t);
             return null;
         }
     }
@@ -94,7 +94,7 @@ public class SqlBackendExecutor implements IBackendExecutor {
                     "[ORM] SQL 后端已装配: {0}（dlz-db-core + HikariCP）", e.dbName);
             return e;
         } catch (Throwable t) {
-            log.warnT("log.orm.sql-init-failed", "[ORM] SQL 后端初始化失败: {0}", t);
+            log.warnT(t, "log.orm.sql-init-failed", "[ORM] SQL 后端初始化失败: {0}", t);
             return null;
         }
     }

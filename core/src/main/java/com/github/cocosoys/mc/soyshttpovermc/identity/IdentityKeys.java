@@ -192,7 +192,7 @@ public final class IdentityKeys {
             UUID uuid = player.getUniqueId();
             return uuid == null ? null : uuid.toString();
         } catch (Throwable t) {
-            log.debugT("log.identity.uuid-derive-fail", "[identity] 名字派生 UUID 失败: {0} ({1})", name, t);
+            log.debugT(t, "log.identity.uuid-derive-fail", "[identity] 名字派生 UUID 失败: {0} ({1})", name, t);
             return null;
         }
     }
@@ -211,7 +211,7 @@ public final class IdentityKeys {
             OfflinePlayer player = Bukkit.getOfflinePlayer(uuid);
             return player == null ? null : player.getName();
         } catch (Throwable t) {
-            log.debugT("log.identity.name-lookup-fail", "[identity] UUID 反查名字失败: {0} ({1})", uuid, t);
+            log.debugT(t, "log.identity.name-lookup-fail", "[identity] UUID 反查名字失败: {0} ({1})", uuid, t);
             return null;
         }
     }

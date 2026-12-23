@@ -185,7 +185,7 @@ public class V1_6HttpSniffer {
                 log.infoT("log.adapter.v16.replaced",
                         "[adapter/v1_6] 已替换监听 ServerSocket → 连接级接入嗅探器生效（{0}）", t.getName());
             } catch (Throwable ex) {
-                log.warnT("log.adapter.v16.replace-failed", "[adapter/v1_6] 替换连接线程失败: {0}", t.getName(), ex);
+                log.warnT(ex, "log.adapter.v16.replace-failed", "[adapter/v1_6] 替换连接线程失败: {0}", t.getName(), ex);
             }
         }
         if (n == 0) {
@@ -342,7 +342,7 @@ public class V1_6HttpSniffer {
             if (isNormalDisconnect(e)) {
                 log.debugT("log.adapter.v16.handle-closed", "[adapter/v1_6] HTTP 连接断开: {0} - {1}", ip, e.toString());
             } else {
-                log.warnT("log.adapter.v16.handle-failed", "[adapter/v1_6] HTTP 连接处理异常: {0} - {1}", ip, String.valueOf(e), e);
+                log.warnT(e, "log.adapter.v16.handle-failed", "[adapter/v1_6] HTTP 连接处理异常: {0} - {1}", ip, String.valueOf(e), e);
             }
         } finally {
             activeSockets.remove(socket);
@@ -491,7 +491,7 @@ public class V1_6HttpSniffer {
             return HttpOutcome.of(respBytes);
         } catch (Exception e) {
             code = 502;
-            log.warnT("log.adapter.v16.tunnel-failed", "[adapter/v1_6] 隧道转换失败", e);
+            log.warnT(e, "log.adapter.v16.tunnel-failed", "[adapter/v1_6] 隧道转换失败", e);
             return HttpOutcome.of(buildRaw("HTTP-Over-MC tunnel error: "
                     + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()), 502));
         } finally {
@@ -785,7 +785,7 @@ public class V1_6HttpSniffer {
                             log.debugT("log.adapter.v16.ws-write-closed",
                                     "[adapter/v1_6] WebSocket 客户端写端断开: {0} - {1}", ip, e.toString());
                         } else {
-                            log.warnT("log.adapter.v16.ws-write-failed",
+                            log.warnT(e, "log.adapter.v16.ws-write-failed",
                                     "[adapter/v1_6] WebSocket 写回客户端失败: {0} - {1}", ip, String.valueOf(e), e);
                         }
                         synchronized (lock) {
@@ -863,7 +863,7 @@ public class V1_6HttpSniffer {
                         log.debugT("log.adapter.v16.ws-client-closed",
                                 "[adapter/v1_6] WebSocket 客户端读端断开: {0} - {1}", ip, e.toString());
                     } else {
-                        log.warnT("log.adapter.v16.ws-client-error",
+                        log.warnT(e, "log.adapter.v16.ws-client-error",
                                 "[adapter/v1_6] WebSocket 客户端读异常: {0} - {1}", ip, String.valueOf(e), e);
                     }
                 }
@@ -1122,7 +1122,7 @@ public class V1_6HttpSniffer {
             try {
                 return doSniffInner();
             } catch (Exception e) {
-                log.warnT("log.adapter.v16.dosniff-failed", "[adapter/v1_6] doSniff 异常", e);
+                log.warnT(e, "log.adapter.v16.dosniff-failed", "[adapter/v1_6] doSniff 异常", e);
                 throw e;
             }
         }

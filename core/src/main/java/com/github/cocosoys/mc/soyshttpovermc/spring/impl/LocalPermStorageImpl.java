@@ -30,7 +30,7 @@ public class LocalPermStorageImpl implements ILocalPermStorage {
         try {
             ok = DATA.insert(bean);
         } catch (Throwable t) {
-            log.warnT("log.permission.local-write-failed", "[permission/local] 写入本地权限表失败: {0}", t);
+            log.warnT(t, "log.permission.local-write-failed", "[permission/local] 写入本地权限表失败: {0}", t);
         }
         return ok;
     }
@@ -41,7 +41,7 @@ public class LocalPermStorageImpl implements ILocalPermStorage {
         try {
             ok = DATA.deleteById(c, id);
         } catch (Throwable t) {
-            log.warnT("log.permission.local-delete-failed", "[permission/local] 删除本地权限表记录失败: {0}", t);
+            log.warnT(t, "log.permission.local-delete-failed", "[permission/local] 删除本地权限表记录失败: {0}", t);
         }
         return ok;
     }

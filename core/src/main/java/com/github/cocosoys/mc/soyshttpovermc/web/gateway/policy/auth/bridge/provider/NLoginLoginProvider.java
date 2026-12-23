@@ -117,7 +117,7 @@ public class NLoginLoginProvider implements LoginProvider, Listener {
             }
             return ok;
         } catch (Throwable t) {
-            log.warnT("log.nlogin.verify-exception", "OpeNLogin 密码校验异常: {0}", t);
+            log.warnT(t, "log.nlogin.verify-exception", "OpeNLogin 密码校验异常: {0}", t);
             return false;
         }
     }
@@ -159,7 +159,7 @@ public class NLoginLoginProvider implements LoginProvider, Listener {
                         context.getMcHost(), context.getMcPort());
                 LinkMessageUtil.send(player, url, "&a[HTTP-Over-MC] 点击此处完成网页登录验证，获取访问令牌");
             } catch (Throwable t) {
-                log.warnT("log.nlogin.ticket-send-fail", "发送网页登录链接失败: {0}", t);
+                log.warnT(t, "log.nlogin.ticket-send-fail", "发送网页登录链接失败: {0}", t);
             }
         }
         if (upgraded > 0) {

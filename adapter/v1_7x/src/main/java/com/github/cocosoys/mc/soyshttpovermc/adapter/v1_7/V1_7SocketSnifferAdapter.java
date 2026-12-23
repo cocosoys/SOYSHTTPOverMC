@@ -97,7 +97,7 @@ public class V1_7SocketSnifferAdapter implements SocketSnifferAdapter {
             } catch (ClassNotFoundException e) {
                 // 该补丁包不存在，尝试下一个
             } catch (Throwable t) {
-                log.warnT("log.adapter.v17.conn-failed", "[adapter/v1_7] 定位 ServerConnection 失败({0})", suffix, t);
+                log.warnT(t, "log.adapter.v17.conn-failed", "[adapter/v1_7] 定位 ServerConnection 失败({0})", suffix, t);
             }
         }
         return null;
@@ -157,7 +157,7 @@ public class V1_7SocketSnifferAdapter implements SocketSnifferAdapter {
                 }
             }
         } catch (Throwable t) {
-            log.warnT("log.adapter.v17.channelfuture-failed", "[adapter/v1_7] 提取监听 ChannelFuture 列表失败", t);
+            log.warnT(t, "log.adapter.v17.channelfuture-failed", "[adapter/v1_7] 提取监听 ChannelFuture 列表失败", t);
             return Collections.emptyList();
         }
         return fallback == null ? Collections.emptyList() : fallback;

@@ -268,7 +268,7 @@ public class SocketSniffer {
                 log.infoT("log.sniffer.installed", "同端口嗅探器已安装：{0} 个端口。访问端口 == Spigot server-port，MC 与 HTTP 共用", n);
             }
         } catch (Throwable t) {
-            log.errorT("log.sniffer.install-error", "安装嗅探器异常", t);
+            log.errorT(t, "log.sniffer.install-error", "安装嗅探器异常", t);
         }
     }
 
@@ -712,7 +712,7 @@ public class SocketSniffer {
             writeResponse(ctx, out, tls, keepAlive);
         } catch (Throwable e) {
             code = 502;
-            log.warnT("log.sniffer.tunnel-fail", "隧道转换失败: {0}", e);
+            log.warnT(e, "log.sniffer.tunnel-fail", "隧道转换失败: {0}", e);
             writeRaw(ctx, "HTTP-Over-MC tunnel error: "
                     + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()), 502, tls);
         } finally {
@@ -882,7 +882,7 @@ public class SocketSniffer {
                 throw new IllegalStateException("No getServerConnection method or ServerConnection field found in " + mcServer.getClass());
             }
         } catch (Throwable t) {
-            log.errorT("log.sniffer.reflect-server-connection-fail", "反射获取 ServerConnection 失败", t);
+            log.errorT(t, "log.sniffer.reflect-server-connection-fail", "反射获取 ServerConnection 失败", t);
             return null;
         }
     }

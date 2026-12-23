@@ -74,7 +74,7 @@ public final class HttpSnifferInstallers {
                 log.debugT("log.sniffer.no-services", "HttpSnifferInstaller 无可用实现（未注册 services）");
             }
         } catch (Throwable t) {
-            log.warnT("log.sniffer.load-failed", "HttpSnifferInstaller 加载失败: {0}",
+            log.warnT(t, "log.sniffer.load-failed", "HttpSnifferInstaller 加载失败: {0}",
                     describeError(t), t);
         }
         return new HttpSnifferInstaller.Unsupported("no supported installer");

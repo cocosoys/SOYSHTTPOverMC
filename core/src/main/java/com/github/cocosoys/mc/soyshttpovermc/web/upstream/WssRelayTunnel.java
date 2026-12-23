@@ -185,7 +185,7 @@ public final class WssRelayTunnel implements UpgradeTunnel {
 
         @Override
         public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
-            log.warnT("log.upstream.ws-client-error", "客户端隧道异常: {0}", String.valueOf(cause));
+            log.warnT(cause, "log.upstream.ws-client-error", "客户端隧道异常: {0}", String.valueOf(cause));
             ctx.close();
         }
     }
