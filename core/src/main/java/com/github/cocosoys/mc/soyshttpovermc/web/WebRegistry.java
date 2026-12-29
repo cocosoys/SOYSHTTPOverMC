@@ -1197,6 +1197,11 @@ public class WebRegistry {
         removeAliases(pluginName);
         // 一并清理该插件的扩展声明页（SPA 路由等虚拟页）
         declaredPages.entrySet().removeIf(e -> pluginName.equals(e.getValue().ownerPlugin));
+        // 一并清理该插件登记的上游转播前缀（避免插件禁用/卸载后仍转发到旧上游）
+        int upRemoved = upstreamRoutes.unregisterByOwner(pluginName);
+        if (upRemoved > 0) {
+            log.infoT("log.web.unregister-upstream-owner", "卸载上游转播（插件 {0}）：{1} 条", pluginName, upRemoved);
+        }
     }
 
     /**
@@ -1239,6 +1244,11 @@ public class WebRegistry {
         int dpN = declaredPages.size();
         declaredPages.entrySet().removeIf(e -> hasTag(e.getValue().tags, tag));
         total += dpN - declaredPages.size();
+        // 一并清理该 tag 登记的上游转播前缀（返回值仍按“网页数量”口径，不把上游条数计入 total）
+        int upRemoved = upstreamRoutes.unregisterByTag(tag);
+        if (upRemoved > 0) {
+            log.infoT("log.web.unregister-upstream-tag", "按 tag 反注册上游转播: {0} 条 (tag={1})", upRemoved, tag);
+        }
         if (total > 0) {
             log.infoT("log.web.unregister-tag", "按 tag 卸载网页: tag={0} 共 {1} 个", tag, total);
         }

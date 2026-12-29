@@ -143,7 +143,6 @@ jobs:
             - `SOYSHTTPOverMC-1_20-${{ steps.get_version.outputs.VERSION }}.jar` —— 1.17 ~ 1.20.4 适配（JDK17 运行）
             - `SOYSHTTPOverMC-1_21-${{ steps.get_version.outputs.VERSION }}.jar` —— 1.20.5 ~ 1.21+ 适配（JDK21 运行）
             - `SOYSHTTPOverMC-1_26-${{ steps.get_version.outputs.VERSION }}.jar` —— 1.26+ 适配（JDK25 运行）
-            - `SOYSHTTPOverMC-Proxy-${{ steps.get_version.outputs.VERSION }}.jar` —— BungeeCord/Velocity 代理端插件（单服/群组子服不加载）
           files: |
             core/target/SOYSHTTPOverMC-1_12-*.jar
             adapter/v1_6x/target/SOYSHTTPOverMC-1_6-*.jar

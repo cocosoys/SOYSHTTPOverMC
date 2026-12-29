@@ -3,6 +3,7 @@ package com.github.cocosoys.mc.soyshttpovermc.web.gateway.policy;
 import com.github.cocosoys.mc.soyshttpovermc.web.gateway.GatewayContext;
 import com.github.cocosoys.mc.soyshttpovermc.web.gateway.PolicyResult;
 import com.github.cocosoys.mc.soyshttpovermc.web.gateway.SecurityPolicy;
+import lombok.CustomLog;
 import org.bukkit.configuration.ConfigurationSection;
 
 import java.util.ArrayList;
@@ -16,6 +17,7 @@ import java.util.List;
  * </ul>
  * trust-proxy=true 时优先取 X-Forwarded-For 首个 IP（用于前置可信代理场景）。
  */
+@CustomLog
 public class IpAllowlistPolicy extends SecurityPolicy {
 
     private boolean defaultAllow = true;
@@ -42,7 +44,11 @@ public class IpAllowlistPolicy extends SecurityPolicy {
         for (String s : cfg.getStringList("list")) {
             if (s == null) continue;
             Cidr c = Cidr.parse(s.trim());
-            if (c != null) rules.add(c);
+            if (c != null) {
+                rules.add(c);
+            } else {
+                log.warn("忽略无效的 IP/CIDR 规则: %s", s);
+            }
         }
     }
 
@@ -71,10 +77,10 @@ public class IpAllowlistPolicy extends SecurityPolicy {
      * IPv4 精确地址或 CIDR 段（a.b.c.d/n，n=0..32）
      */
     private static final class Cidr {
-        final int base;
+        final long base;
         final int mask;
 
-        Cidr(int base, int mask) {
+        Cidr(long base, int mask) {
             this.base = base;
             this.mask = mask;
         }
@@ -91,7 +97,7 @@ public class IpAllowlistPolicy extends SecurityPolicy {
                 } else {
                     ipPart = s;
                 }
-                int ip = ipv4(ipPart);
+                long ip = ipv4(ipPart);
                 if (ip < 0) return null;
                 return new Cidr(ip, bits);
             } catch (Exception e) {
@@ -100,26 +106,26 @@ public class IpAllowlistPolicy extends SecurityPolicy {
         }
 
         boolean matches(String ipStr) {
-            int ip = ipv4(ipStr);
+            long ip = ipv4(ipStr);
             if (ip < 0) return false;
             if (mask == 32) return base == ip;
-            int m = mask == 0 ? 0 : (0xFFFFFFFF << (32 - mask));
+            long m = mask == 0 ? 0L : (0xFFFFFFFFL << (32 - mask)) & 0xFFFFFFFFL;
             return (base & m) == (ip & m);
         }
 
-        private static int ipv4(String s) {
+        private static long ipv4(String s) {
             try {
                 String[] p = s.split("\\.");
-                if (p.length != 4) return -1;
-                int v = 0;
+                if (p.length != 4) return -1L;
+                long v = 0L;
                 for (String part : p) {
                     int x = Integer.parseInt(part);
-                    if (x < 0 || x > 255) return -1;
+                    if (x < 0 || x > 255) return -1L;
                     v = (v << 8) | x;
                 }
                 return v;
             } catch (Exception e) {
-                return -1;
+                return -1L;
             }
         }
     }

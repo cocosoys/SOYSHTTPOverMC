@@ -24,14 +24,12 @@ public class CacheMap<K, V> implements Map<K, V> {
      * 取缓存，缺失时用 supplier 计算并写入（PojoCache 元数据惰性构建使用）。
      */
     public V getAndSet(K key, Supplier<V> supplier) {
-        V v = delegate.get(key);
-        if (v == null && supplier != null) {
-            v = supplier.get();
-            if (v != null) {
-                delegate.put(key, v);
-            }
+        if (supplier == null) {
+            return delegate.get(key);
         }
-        return v;
+        // 以 ConcurrentHashMap.computeIfAbsent 保证同 key 并发 miss 只计算一次；
+        // supplier 返回 null 时按 Map 语义不写入缓存。
+        return delegate.computeIfAbsent(key, k -> supplier.get());
     }
 
     @Override
